@@ -1,5 +1,5 @@
 <p align="center">
-  <img alt="DGPT" src="public/mark.svg" width="84" />
+  <img alt="DGPT" src="mark.svg" width="84" />
 </p>
 
 <h1 align="center">DGPT for Android</h1>
