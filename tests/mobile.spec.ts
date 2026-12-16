@@ -1760,7 +1760,7 @@ test('startup update check shows popup for newer GitHub release, remembers dismi
           10,
         )
       else if (mode === 'same')
-        setTimeout(() => w.dgptResult(id, 200, JSON.stringify({ tag: 'v2.2.1', url: '', notes: '' })), 10)
+        setTimeout(() => w.dgptResult(id, 200, JSON.stringify({ tag: 'v2.3.0', url: '', notes: '' })), 10)
       else setTimeout(() => w.dgptResult(id, 0, ''), 10)
     }
   })

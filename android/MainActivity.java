@@ -622,7 +622,7 @@ public final class MainActivity extends Activity {
                     conn.setConnectTimeout(6000);
                     conn.setReadTimeout(8000);
                     conn.setRequestProperty("Accept", "application/vnd.github+json");
-                    conn.setRequestProperty("User-Agent", "DGPT-Android/2.2");
+                    conn.setRequestProperty("User-Agent", "DGPT-Android/2.3");
                     int status = conn.getResponseCode();
                     if (status != 200) { deliver(id, status, ""); return; }
                     ByteArrayOutputStream result = new ByteArrayOutputStream();

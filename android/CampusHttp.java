@@ -37,7 +37,7 @@ final class CampusHttp {
             conn.setUseCaches(false);
             conn.setConnectTimeout(4500);
             conn.setReadTimeout(7000);
-            conn.setRequestProperty("User-Agent", "DGPT-Android/2.2");
+            conn.setRequestProperty("User-Agent", "DGPT-Android/2.3");
             conn.setRequestProperty("Cache-Control", "no-cache");
             if (meal) {
                 conn.setDoOutput(true);
