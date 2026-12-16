@@ -88,6 +88,10 @@ public final class MainActivity extends Activity {
     private boolean locked, away;
     private long hiddenAt;
     private Runnable afterAuth, authFailed;
+    // Background inference & completion notification state.
+    private volatile boolean foreground = true, inferring;
+    private volatile String inferringTitle = "";
+    private String pendingOpenChat;
 
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
@@ -95,6 +99,7 @@ public final class MainActivity extends Activity {
         SharedPreferences look = getSharedPreferences("theme", MODE_PRIVATE);
         dark = look.getBoolean("system", true) ? night() : look.getBoolean("dark", false);
         web = new WebView(this);
+        web.setOverScrollMode(View.OVER_SCROLL_NEVER);
         accept(getIntent());
         // Resize the WebView itself. Padding a WebView leaves its CSS viewport
         // behind the IME when Android draws the window edge-to-edge.
@@ -261,9 +266,23 @@ public final class MainActivity extends Activity {
     }
     @Override public void onRequestPermissionsResult(int code, String[] permissions, int[] results) {
         super.onRequestPermissionsResult(code, permissions, results);
-        if (code != 7) return;
-        if (results.length > 0 && results[0] == android.content.pm.PackageManager.PERMISSION_GRANTED) findPlace();
-        else located(locationGeneration, null);
+        if (code == 7) {
+            if (results.length > 0 && results[0] == android.content.pm.PackageManager.PERMISSION_GRANTED) findPlace();
+            else located(locationGeneration, null);
+            return;
+        }
+        if (code == 8 || code == 9) {
+            boolean granted = results.length > 0 && results[0] == android.content.pm.PackageManager.PERMISSION_GRANTED;
+            SharedPreferences.Editor ed = getSharedPreferences("notify", MODE_PRIVATE).edit().putBoolean("asked", true);
+            if (code == 8) ed.putBoolean("on", granted);
+            ed.apply();
+            if (granted) InferenceService.ensureChannels(this);
+            boolean active = granted && notifyPref();
+            if (web != null && !isDestroyed()) {
+                if (code == 8) web.evaluateJavascript("window.dgptNotify && dgptNotify(" + granted + "," + active + ",false)", null);
+                else web.evaluateJavascript("window.dgptNotify && dgptNotify(true," + active + ",true)", null);
+            }
+        }
     }
     // Hands a phone action to the app that does it (clock, calendar, maps).
     private boolean launch(Intent i) {
@@ -321,12 +340,19 @@ public final class MainActivity extends Activity {
         super.onNewIntent(intent);
         accept(intent);
         if (shared != null) web.evaluateJavascript("window.dgptShared && dgptShared()", null);
+        if (pendingOpenChat != null && web != null && !isDestroyed()) {
+            String cid = pendingOpenChat;
+            pendingOpenChat = null;
+            web.evaluateJavascript("window.dgptOpenChat && dgptOpenChat(" + JSONObject.quote(cid) + ")", null);
+        }
     }
     // Text, photos and PDFs shared from other apps wait here until the page takes them.
     private void accept(Intent intent) {
         if (intent == null) return;
         String action = intent.getAction();
         if (Intent.ACTION_SEND.equals(action) || Intent.ACTION_SEND_MULTIPLE.equals(action)) shared = intent;
+        String cid = intent.getStringExtra(InferenceService.EXTRA_CHAT_ID);
+        if (cid != null && !cid.isEmpty()) pendingOpenChat = cid;
     }
     @Override public void onConfigurationChanged(Configuration config) {
         super.onConfigurationChanged(config);
@@ -356,11 +382,36 @@ public final class MainActivity extends Activity {
         }
     }
     private boolean lockOn() { return getSharedPreferences("lock", MODE_PRIVATE).getBoolean("on", false); }
+    private boolean notifyPref() { return getSharedPreferences("notify", MODE_PRIVATE).getBoolean("on", true); }
+    private boolean canNotify() {
+        android.app.NotificationManager nm = getSystemService(android.app.NotificationManager.class);
+        if (nm != null && !nm.areNotificationsEnabled()) return false;
+        if (android.os.Build.VERSION.SDK_INT >= 33) {
+            return checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS)
+                == android.content.pm.PackageManager.PERMISSION_GRANTED;
+        }
+        return true;
+    }
     private boolean secure() {
         android.app.KeyguardManager km = getSystemService(android.app.KeyguardManager.class);
         return km != null && km.isDeviceSecure();
     }
+    @Override protected void onResume() {
+        super.onResume();
+        foreground = true;
+        InferenceService.stop(this);
+        InferenceService.cancelDone(this);
+        if (web != null && !isDestroyed()) {
+            web.evaluateJavascript("window.dgptNotify && dgptNotify(true," + (notifyPref() && canNotify()) + ",true)", null);
+        }
+    }
+    @Override protected void onPause() {
+        foreground = false;
+        if (inferring) InferenceService.start(this, lockOn() ? "" : inferringTitle);
+        super.onPause();
+    }
     @Override protected void onStop() {
+        foreground = false;
         super.onStop();
         hiddenAt = android.os.SystemClock.elapsedRealtime();
     }
@@ -459,6 +510,7 @@ public final class MainActivity extends Activity {
     }
     @Override protected void onDestroy() {
         cancelPlace();
+        InferenceService.stop(this);
         for (String id : calls.keySet()) new Bridge().cancel(id);
         if (tts != null) tts.shutdown();
         web.destroy();
@@ -543,6 +595,13 @@ public final class MainActivity extends Activity {
         @JavascriptInterface public void cancel(String id) {
             HttpsURLConnection conn = calls.remove(id);
             if (conn != null) new Thread(conn::disconnect).start();
+        }
+        // Read-only public boards. Never route these requests through the authenticated AI client.
+        @JavascriptInterface public void noticePage(String id, String path) {
+            new Thread(() -> {
+                try { deliver(id, 200, CampusHttp.read(path, id, calls)); }
+                catch (Exception e) { deliver(id, 0, ""); }
+            }).start();
         }
         @JavascriptInterface public void testMcp(String id, String address) {
             new Thread(() -> {
@@ -854,6 +913,7 @@ public final class MainActivity extends Activity {
         @JavascriptInterface public void setLanguage(String code) {
             if (!TEXT.containsKey(code)) return;
             getSharedPreferences("lang", MODE_PRIVATE).edit().putString("lang", code).apply();
+            if (canNotify()) InferenceService.ensureChannels(MainActivity.this);
             runOnUiThread(() -> {
                 if (cover == null) return;
                 ((android.widget.TextView) cover.findViewWithTag("text")).setText(tr("locked"));
@@ -983,6 +1043,65 @@ public final class MainActivity extends Activity {
                 : "ok".equals(kind) ? android.view.HapticFeedbackConstants.CONTEXT_CLICK
                 : android.view.HapticFeedbackConstants.CLOCK_TICK;
             runOnUiThread(() -> { if (web != null && !isDestroyed()) web.performHapticFeedback(effect); });
+        }
+        // Background inference continuation + completion alert bridge.
+        @JavascriptInterface public boolean isNotifyOn() { return notifyPref() && canNotify(); }
+        @JavascriptInterface public void setNotify(boolean on) {
+            runOnUiThread(() -> {
+                if (!on) {
+                    getSharedPreferences("notify", MODE_PRIVATE).edit().putBoolean("on", false).apply();
+                    web.evaluateJavascript("window.dgptNotify && dgptNotify(true,false,false)", null);
+                    return;
+                }
+                if (canNotify()) {
+                    getSharedPreferences("notify", MODE_PRIVATE).edit().putBoolean("on", true).apply();
+                    InferenceService.ensureChannels(MainActivity.this);
+                    web.evaluateJavascript("window.dgptNotify && dgptNotify(true,true,false)", null);
+                    return;
+                }
+                boolean asked = getSharedPreferences("notify", MODE_PRIVATE).getBoolean("asked", false);
+                if (android.os.Build.VERSION.SDK_INT >= 33
+                        && (!asked || shouldShowRequestPermissionRationale(android.Manifest.permission.POST_NOTIFICATIONS))) {
+                    requestPermissions(new String[]{android.Manifest.permission.POST_NOTIFICATIONS}, 8);
+                    return;
+                }
+                // Permission permanently denied or blocked in OS settings: open notification settings directly.
+                getSharedPreferences("notify", MODE_PRIVATE).edit().putBoolean("on", true).apply();
+                away = true;
+                try {
+                    startActivity(new Intent(android.provider.Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+                        .putExtra(android.provider.Settings.EXTRA_APP_PACKAGE, getPackageName()));
+                } catch (Exception ignored) { away = false; }
+                web.evaluateJavascript("window.dgptNotify && dgptNotify(false,false,false)", null);
+            });
+        }
+        @JavascriptInterface public void maybeAskNotify() {
+            if (android.os.Build.VERSION.SDK_INT < 33) return;
+            runOnUiThread(() -> {
+                SharedPreferences p = getSharedPreferences("notify", MODE_PRIVATE);
+                if (!p.getBoolean("on", true) || p.getBoolean("asked", false) || canNotify()) return;
+                p.edit().putBoolean("asked", true).apply();
+                requestPermissions(new String[]{android.Manifest.permission.POST_NOTIFICATIONS}, 9);
+            });
+        }
+        @JavascriptInterface public void setInferring(boolean active, String title) {
+            inferring = active;
+            inferringTitle = title == null ? "" : title;
+            if (!active) InferenceService.stop(MainActivity.this);
+            else if (!foreground) InferenceService.start(MainActivity.this, lockOn() ? "" : inferringTitle);
+        }
+        @JavascriptInterface public void notifyAnswer(String chatId, String title, String preview, boolean failed) {
+            inferring = false;
+            inferringTitle = "";
+            InferenceService.stop(MainActivity.this);
+            if (!foreground && notifyPref() && canNotify()) {
+                InferenceService.notifyDone(MainActivity.this, chatId, title, preview, lockOn(), failed);
+            }
+        }
+        @JavascriptInterface public String takeOpenChat() {
+            String cid = pendingOpenChat;
+            pendingOpenChat = null;
+            return cid == null ? "" : cid;
         }
         private void deliver(String id,int status,String response) {
             String js = "window.dgptResult && dgptResult(" + JSONObject.quote(id) + "," + status + "," + JSONObject.quote(response) + ")";

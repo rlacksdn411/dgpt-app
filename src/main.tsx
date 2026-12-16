@@ -8,16 +8,14 @@ import {
   useCallback,
   useEffect,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
   type ReactNode,
 } from 'react'
 import Markdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
-import remarkMath from 'remark-math'
-import rehypeKatex from 'rehype-katex'
-import 'katex/dist/katex.min.css'
-import { mathMarkdown, plainEquations } from './math'
+import { hasMath, loadMath, mathMarkdown, peekMath, plainEquations, type MathPlugins } from './math'
 import {
   ArrowDown,
   ArrowUpRight,
@@ -359,7 +357,7 @@ function FileCard({
   )
 }
 // An answer with any files it made shown as cards between its sentences.
-function Reply({
+const Reply = memo(function Reply({
   text,
   links,
   at,
@@ -373,7 +371,10 @@ function Reply({
   streaming?: boolean
 }) {
   // A finished answer whose last block was never closed still made that file.
-  const parts = splitFiles(text).map((p) => (p.kind === 'file' && !streaming ? { ...p, done: true } : p))
+  const parts = useMemo(
+    () => splitFiles(text).map((p) => (p.kind === 'file' && !streaming ? { ...p, done: true } : p)),
+    [text, streaming],
+  )
   if (!parts.some((p) => p.kind === 'file')) return <Answer text={text} links={links} />
   return (
     <div className="reply">
@@ -386,7 +387,7 @@ function Reply({
       )}
     </div>
   )
-}
+})
 function nodeText(node: ReactNode): string {
   if (typeof node === 'string' || typeof node === 'number') return String(node)
   if (Array.isArray(node)) return node.map(nodeText).join('')
@@ -472,27 +473,59 @@ function ImageLightbox({ pic, onClose }: { pic: Picture; onClose: () => void }) 
     document.body,
   )
 }
+const katexOptions = { trust: false, maxSize: 20, maxExpand: 500, strict: 'ignore' } as const
+const mdBaseComponents = {
+  img: () => null,
+  pre: ({ children }: { children?: ReactNode }) => <CodeBlock>{children}</CodeBlock>,
+}
+const mdComponentsWithLinks = {
+  ...mdBaseComponents,
+  a: ({ href, children }: { href?: string; children?: ReactNode }) =>
+    href?.startsWith('https://') ? (
+      <a href={href} target="_blank" rel="noreferrer">
+        {children}
+      </a>
+    ) : (
+      <span>{children}</span>
+    ),
+}
+const mdComponentsNoLinks = {
+  ...mdBaseComponents,
+  a: ({ children }: { children?: ReactNode }) => <span>{children}</span>,
+}
 // Links stay clickable, except inline web citations (those are listed as sources).
+// KaTeX + remark-math are loaded lazily only when a message actually contains math.
 const Answer = memo(function Answer({ text, links }: { text: string; links: boolean }) {
+  const wantsMath = hasMath(text)
+  const [math, setMath] = useState<MathPlugins | null>(() => (wantsMath ? peekMath() : null))
+  useEffect(() => {
+    if (!wantsMath || math) return
+    let live = true
+    void loadMath().then((m) => live && setMath(m))
+    return () => {
+      live = false
+    }
+  }, [wantsMath, math])
+  const remarkPlugins = useMemo(
+    () => (wantsMath && math ? [remarkGfm, math.remarkMath] : [remarkGfm]),
+    [wantsMath, math],
+  )
+  const rehypePlugins = useMemo(
+    () =>
+      wantsMath && math
+        ? ([[math.rehypeKatex, katexOptions]] as [typeof math.rehypeKatex, typeof katexOptions][])
+        : [],
+    [wantsMath, math],
+  )
+  const source = useMemo(() => (wantsMath && math ? mathMarkdown(text) : text), [text, wantsMath, math])
   return (
     <div className="md">
       <Markdown
-        remarkPlugins={[remarkGfm, remarkMath]}
-        rehypePlugins={[[rehypeKatex, { trust: false, maxSize: 20, maxExpand: 500, strict: 'ignore' }]]}
-        components={{
-          img: () => null,
-          pre: ({ children }) => <CodeBlock>{children}</CodeBlock>,
-          a: ({ href, children }) =>
-            links && href?.startsWith('https://') ? (
-              <a href={href} target="_blank" rel="noreferrer">
-                {children}
-              </a>
-            ) : (
-              <span>{children}</span>
-            ),
-        }}
+        remarkPlugins={remarkPlugins}
+        rehypePlugins={rehypePlugins}
+        components={links ? mdComponentsWithLinks : mdComponentsNoLinks}
       >
-        {mathMarkdown(text)}
+        {source}
       </Markdown>
     </div>
   )
@@ -500,8 +533,8 @@ const Answer = memo(function Answer({ text, links }: { text: string; links: bool
 type RowRect = { top: number; bottom: number; right: number }
 // Android's back button closes the open save sheet before anything else.
 let closeSheet: (() => void) | null = null
-type SaveKind = 'pdf' | 'docx' | 'pptx' | 'xlsx' | 'csv' | 'txt' | 'md'
-// 저장: the answer as PDF, Word, PowerPoint, text or Markdown; its tables as Excel or CSV.
+type SaveKind = 'pdf' | 'docx' | 'xlsx' | 'csv' | 'txt' | 'md'
+// 저장: the answer as PDF, Word, text or Markdown; its tables as Excel or CSV.
 function SaveMenu({
   hasTable,
   save,
@@ -521,7 +554,7 @@ function SaveMenu({
       window.removeEventListener('keydown', esc)
     }
   }, [open])
-  const item = (kind: SaveKind, Icon: typeof FileDown, label: string, hint: string) => (
+  const item = (kind: SaveKind, Icon: typeof FileDown, label: string) => (
     <button
       role="menuitem"
       onClick={() => {
@@ -529,11 +562,8 @@ function SaveMenu({
         save(kind, root.current?.closest('article')?.querySelector<HTMLElement>('.reply, .md') ?? null)
       }}
     >
-      <Icon />
-      <span>
-        {label}
-        <small>{hint}</small>
-      </span>
+      <Icon aria-hidden="true" />
+      {label}
     </button>
   )
   return (
@@ -547,13 +577,12 @@ function SaveMenu({
           <div className="sheet-backdrop" onClick={() => setOpen(false)}>
             <div className="sheet" role="menu" aria-label={T.saveAs} onClick={(e) => e.stopPropagation()}>
               <p className="sheet-title">{T.saveAs}</p>
-              {item('pdf', FileText, 'PDF', T.pdfHint)}
-              {item('docx', FileType, 'Word (DOCX)', T.docxHint)}
-              {item('pptx', Presentation, 'PowerPoint (PPTX)', T.pptxHint)}
-              {hasTable && item('xlsx', FileSpreadsheet, T.xlsxLabel, T.xlsxHint)}
-              {hasTable && item('csv', Sheet, T.csvLabel, T.csvHint)}
-              {item('txt', LetterText, T.txtLabel, T.txtHint)}
-              {item('md', FileCode, 'Markdown', T.mdHint)}
+              {item('pdf', FileText, 'PDF')}
+              {item('docx', FileType, 'Word (DOCX)')}
+              {hasTable && item('xlsx', FileSpreadsheet, T.xlsxLabel)}
+              {hasTable && item('csv', Sheet, T.csvLabel)}
+              {item('txt', LetterText, T.txtLabel)}
+              {item('md', FileCode, 'Markdown')}
             </div>
           </div>,
           document.body,
@@ -621,6 +650,8 @@ function App() {
   const [tool, setTool] = useState<'web' | 'code' | null>(null)
   const [partial, setPartial] = useState('')
   const partialText = useRef('')
+  const partialFrame = useRef(0)
+  useEffect(() => () => cancelAnimationFrame(partialFrame.current), [])
   const [reading, setReading] = useState(false)
   const [editing, setEditing] = useState<number | null>(null)
   const [speaking, setSpeaking] = useState<number | null>(null)
@@ -648,6 +679,10 @@ function App() {
     if (!native?.setLock) return
     if (on && !native.lockAvailable?.()) return toast(T.needScreenLock)
     native.setLock(on)
+  }
+  const [notifyOn, setNotifyOn] = useState(() => Boolean(native?.isNotifyOn?.()))
+  const changeNotify = (on: boolean) => {
+    native?.setNotify?.(on)
   }
   const [selected, select] = useState<Chat | null>(null)
   const [rename, setRename] = useState('')
@@ -724,6 +759,7 @@ function App() {
     request.current?.abort()
     request.current = null
     setBusy(false)
+    native?.setInferring?.(false, '')
   }
   const switchTo = (next: Chat | null, temporary = false) => {
     stop()
@@ -759,6 +795,11 @@ function App() {
         if (!live) return
         currentChats.current = list
         setChats(list)
+        const openId = native?.takeOpenChat?.()
+        if (openId) {
+          const hit = list.find((c) => c.id === openId)
+          if (hit) setChat(hit)
+        }
       } catch (err) {
         // The Keystore key is gone (e.g. after restoring a backup), so the old history
         // can never be decrypted. Start a new, empty vault.
@@ -1050,6 +1091,21 @@ function App() {
         toast(on ? T.lockOn : T.lockOff)
       } else toast(T.lockUnchanged)
     }
+    window.dgptNotify = (ok, on, silent) => {
+      setNotifyOn(on)
+      if (silent) return
+      if (ok) toast(on ? T.notifyOn : T.notifyOff)
+      else toast(T.notifyNeedPerm)
+    }
+    window.dgptOpenChat = (cid) => {
+      const hit = currentChats.current.find((c) => c.id === cid)
+      if (!hit) return
+      setChat(hit)
+      setTemp(false)
+      setScreen(null)
+      openDrawer(false)
+      close()
+    }
     takeShared.current()
   }, [])
   // Quietly check GitHub Releases once on launch (Android only, rate-limited to every 12h).
@@ -1133,6 +1189,44 @@ function App() {
       document.removeEventListener('dragstart', blockSelect)
     }
   }, [])
+  // Mobile edge-swipe right opens the sidebar drawer; swipe left closes it (passive, zero scroll lag).
+  const swipeState = useRef<{ drawer: boolean; blocked: boolean }>({ drawer: false, blocked: false })
+  swipeState.current = { drawer, blocked: Boolean(dialog || screen || lightbox || rowMenu) }
+  useEffect(() => {
+    const mobile = matchMedia('(max-width: 800px)')
+    let startX = 0
+    let startY = 0
+    let active = false
+    const onStart = (e: TouchEvent) => {
+      if (!mobile.matches || e.touches.length !== 1 || swipeState.current.blocked) return
+      const t = e.touches[0]
+      if (!swipeState.current.drawer && t.clientX > 28) return
+      startX = t.clientX
+      startY = t.clientY
+      active = true
+    }
+    const onEnd = (e: TouchEvent) => {
+      if (!active || !e.changedTouches.length) return
+      active = false
+      const t = e.changedTouches[0]
+      const dx = t.clientX - startX
+      const dy = t.clientY - startY
+      if (Math.abs(dx) < 54 || Math.abs(dx) < Math.abs(dy) * 1.5) return
+      if (!swipeState.current.drawer && dx > 0) openDrawer(true)
+      else if (swipeState.current.drawer && dx < 0) openDrawer(false)
+    }
+    const onCancel = () => {
+      active = false
+    }
+    document.addEventListener('touchstart', onStart, { passive: true })
+    document.addEventListener('touchend', onEnd, { passive: true })
+    document.addEventListener('touchcancel', onCancel, { passive: true })
+    return () => {
+      document.removeEventListener('touchstart', onStart)
+      document.removeEventListener('touchend', onEnd)
+      document.removeEventListener('touchcancel', onCancel)
+    }
+  }, [])
   useEffect(() => {
     window.dgptBack = () => {
       if (closeSheet) closeSheet()
@@ -1146,28 +1240,47 @@ function App() {
     }
   })
   const shownChat = useRef<string | undefined>(undefined)
-  useEffect(() => {
+  useLayoutEffect(() => {
     const el = scroll.current
     if (!el) return
-    // Glide to new messages; jump when opening a different chat.
+    // Jump immediately before paint when opening another chat; glide only on new messages.
     const same = shownChat.current === chat?.id
     shownChat.current = chat?.id
     if (!same) {
       atBottom.current = true
       setShowJump(false)
+      el.scrollTop = el.scrollHeight
+      return
     }
-    el.scrollTo({ top: el.scrollHeight, behavior: same ? 'smooth' : 'instant' })
+    // A board answer arrives in one batch. Start at the first notice unless the reader scrolled away.
+    if (atBottom.current && !busy && chat?.messages.at(-1)?.noticeHeading) {
+      const answer = el.querySelector('article:last-child .notice-answer')
+      if (answer) {
+        el.scrollTop += answer.getBoundingClientRect().top - el.getBoundingClientRect().top - 56
+        atBottom.current = el.scrollHeight - el.scrollTop - el.clientHeight < 40
+        return
+      }
+    }
+    if (atBottom.current) el.scrollTop = el.scrollHeight
   }, [chat?.id, chat?.messages.length, busy, failure])
   useEffect(() => {
     const el = scroll.current
     if (!el) return
+    let raf = 0
     const observer = new ResizeObserver(() => {
-      if (atBottom.current) el.scrollTop = el.scrollHeight
+      if (!atBottom.current || raf) return
+      raf = requestAnimationFrame(() => {
+        raf = 0
+        if (atBottom.current) el.scrollTop = el.scrollHeight
+      })
     })
     observer.observe(el)
     // Streaming answers grow the column, not the scroller.
     if (el.firstElementChild) observer.observe(el.firstElementChild)
-    return () => observer.disconnect()
+    return () => {
+      cancelAnimationFrame(raf)
+      observer.disconnect()
+    }
   }, [chat?.id])
   const submit = async (config = connection, retry = false, typed?: string) => {
     if (request.current) return
@@ -1220,6 +1333,8 @@ function App() {
     save(next)
     fail('')
     setBusy(true)
+    native?.maybeAskNotify?.()
+    native?.setInferring?.(true, next.title)
     setTool(null)
     partialText.current = ''
     setPartial('')
@@ -1234,7 +1349,12 @@ function App() {
         onText: (t) => {
           if (request.current !== controller) return
           partialText.current = t
-          setPartial(t)
+          if (!partialFrame.current) {
+            partialFrame.current = requestAnimationFrame(() => {
+              partialFrame.current = 0
+              if (request.current === controller) setPartial(partialText.current)
+            })
+          }
         },
         onTool: (mode) => {
           if (request.current === controller) setTool(mode)
@@ -1250,7 +1370,8 @@ function App() {
           {
             role: 'assistant',
             content: answer.content,
-            model: config.model,
+            model: answer.noticeHeading && !answer.summarized ? '대구대학교' : config.model,
+            ...(answer.noticeHeading ? { noticeHeading: answer.noticeHeading } : {}),
             at: now,
             durationMs: now - startedAt,
             ...(answer.sources.length ? { sources: answer.sources } : {}),
@@ -1261,6 +1382,12 @@ function App() {
         ],
       }
       settle(done, keep)
+      const preview = flattenFiles(answer.content, false)
+        .replace(/[#*_`>~[\]()]/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim()
+        .slice(0, 220)
+      native?.notifyAnswer?.(done.id, done.title, preview, false)
       if (answer.memory.length && profile.memoryOn) {
         const known = personalRef.current.memories ?? []
         const added = answer.memory.filter((m) => !known.includes(m))
@@ -1270,7 +1397,7 @@ function App() {
         }
       }
       // Name a new chat after its first answer, unless the user renamed it meanwhile.
-      if (fresh && keep && text)
+      if (fresh && keep && text && !answer.noticeHeading)
         void nameChat(config, text, answer.content)
           .then((title) => {
             const current = currentChats.current.find((c) => c.id === done.id)
@@ -1289,12 +1416,18 @@ function App() {
           { ...next, messages: [...messages, { role: 'assistant', content: got, model: config.model }] },
           keep,
         )
-      else if (request.current === controller) fail((e as Error).message)
+      else if (request.current === controller) {
+        fail((e as Error).message)
+        native?.notifyAnswer?.(next.id, next.title, '', true)
+      }
     } finally {
       if (request.current === controller) {
         request.current = null
         setBusy(false)
+        native?.setInferring?.(false, '')
       }
+      cancelAnimationFrame(partialFrame.current)
+      partialFrame.current = 0
       partialText.current = ''
       setPartial('')
       setTool(null)
@@ -1342,6 +1475,233 @@ function App() {
       toast(T.copyManually)
     }
   }
+  const chatGroups = useMemo(() => groupChats(chats), [chats, langChoice])
+  const streamingText = useMemo(() => {
+    if (!busy || !partial) return ''
+    const raw = extract(partial, true).content
+    return raw && tool === 'web' ? withoutCitations(raw) : raw
+  }, [busy, partial, tool])
+  const msgHandlers = useRef({
+    copy,
+    startEdit,
+    useFile,
+    toast,
+    speak,
+    branch,
+    exportAnswer,
+    submit,
+    connection,
+  })
+  msgHandlers.current = {
+    copy,
+    startEdit,
+    useFile,
+    toast,
+    speak,
+    branch,
+    exportAnswer,
+    submit,
+    connection,
+  }
+  const renderedMessages = useMemo(() => {
+    if (!chat) return null
+    return chat.messages.map((m, i) =>
+      m.role === 'user' ? (
+        <div key={i} className="user-turn">
+          {!!(m.files?.length || m.imageNames?.length) && (
+            <Cards
+              preview={setLightbox}
+              items={[
+                ...(m.images?.map((p) => ({ name: p.name, image: p })) ??
+                  (m.imageNames ?? []).map((name) => ({ name }))),
+                ...(m.files ?? []),
+              ]}
+            />
+          )}
+          {m.content && <div className="user">{m.content}</div>}
+          {(!chat.demo && !busy) || m.content ? (
+            <div className="user-actions">
+              {m.content && (
+                <button
+                  className={'icon edit' + (copiedIdx === i ? ' active' : '')}
+                  onClick={() => void msgHandlers.current.copy(m.content, i, T.questionCopied)}
+                  aria-label={T.copyQuestion}
+                  title={T.copyQuestion}
+                >
+                  {copiedIdx === i ? <Check /> : <Copy />}
+                </button>
+              )}
+              {!chat.demo && !busy && (
+                <button
+                  className="icon edit"
+                  onClick={() => void msgHandlers.current.startEdit(i)}
+                  aria-label={T.editQuestion}
+                  title={T.editQuestion}
+                >
+                  <Pencil />
+                </button>
+              )}
+            </div>
+          ) : null}
+        </div>
+      ) : (
+        <article key={i}>
+          <div className="byline">
+            <img src="/mark.svg" alt="" />
+            DGPT
+            <small>
+              {m.model}
+              {m.durationMs != null && m.durationMs >= 200
+                ? (m.model ? ' · ' : '') + T.elapsedSec((m.durationMs / 1000).toFixed(1))
+                : ''}
+            </small>
+          </div>
+          {m.noticeHeading ? (
+            <div className="md notice-answer">
+              <p>{m.noticeHeading}</p>
+              {m.sources?.map((src, j) => (
+                <div key={src.url}>
+                  {src.posted && (
+                    <strong>
+                      {j + 1}. {src.title}
+                    </strong>
+                  )}
+                  {src.summary && <p>{src.summary}</p>}
+                  <a
+                    href={src.url}
+                    target="_blank"
+                    rel="noreferrer"
+                    title={src.url}
+                    aria-label={src.posted ? src.title + ' 원문 열기' : src.title}
+                  >
+                    {src.posted
+                      ? ['대구대 공지 원문', src.category, src.posted].filter(Boolean).join(' · ')
+                      : src.title}
+                    <ArrowUpRight aria-hidden="true" />
+                  </a>
+                  {!!src.attachments?.length && (
+                    <details className="notice-files">
+                      <summary>{'첨부 ' + src.attachments.length + '개'}</summary>
+                      {src.attachments.map((f) => (
+                        <a key={f.url} href={f.url} target="_blank" rel="noreferrer">
+                          {f.name}
+                          <ArrowUpRight aria-hidden="true" />
+                        </a>
+                      ))}
+                    </details>
+                  )}
+                </div>
+              ))}
+            </div>
+          ) : (
+            <Reply
+              text={shown(m)}
+              links={!m.sources?.length}
+              at={m.at}
+              use={
+                chat.demo
+                  ? undefined
+                  : (part, body, action) => void msgHandlers.current.useFile(part, m, body, action)
+              }
+            />
+          )}
+          {!!m.actions?.length && (
+            <ActionCards actions={m.actions} toast={(msg) => msgHandlers.current.toast(msg)} />
+          )}
+          {!!m.links?.length && (
+            <div className="campus-links">
+              {m.links.map((id) => {
+                const x = findService(id)
+                return (
+                  x && (
+                    <a
+                      key={id}
+                      href={x.url}
+                      target="_blank"
+                      rel="noreferrer"
+                      aria-label={T.openService(serviceName(x))}
+                    >
+                      <School />
+                      {serviceName(x)}
+                      <ArrowUpRight />
+                    </a>
+                  )
+                )
+              })}
+            </div>
+          )}
+          {!m.noticeHeading && !!m.sources?.length && (
+            <div className="sources">
+              <span>{T.sources}</span>
+              {m.sources.map((src, j) => (
+                <a key={src.url} href={src.url} target="_blank" rel="noreferrer" title={src.url}>
+                  <b>{j + 1}</b>
+                  <span>{src.title}</span>
+                  <small>{hostOf(src.url)}</small>
+                </a>
+              ))}
+            </div>
+          )}
+          <div className="actions">
+            <button
+              className={'icon' + (copiedIdx === i ? ' active' : '')}
+              onClick={() => void msgHandlers.current.copy(flattenFiles(shown(m)), i)}
+              aria-label={T.copyAnswer}
+            >
+              {copiedIdx === i ? <Check /> : <Copy />}
+            </button>
+            <button
+              className={'icon' + (speaking === i ? ' active' : '')}
+              onClick={() => msgHandlers.current.speak(i, flattenFiles(shown(m), false))}
+              aria-label={speaking === i ? T.stopReading : T.readAloud}
+            >
+              {speaking === i ? <VolumeX /> : <Volume2 />}
+            </button>
+            {!temp && !chat.demo && !busy && editing === null && (
+              <button
+                className="icon"
+                onClick={() => msgHandlers.current.branch(i)}
+                aria-label={T.branch}
+                title={T.branch}
+              >
+                <GitBranch />
+              </button>
+            )}
+            <SaveMenu
+              hasTable={/^\s*\|.*\|\s*$/m.test(m.content)}
+              save={(kind, body) => void msgHandlers.current.exportAnswer(kind, i, m, body)}
+            />
+            {!chat.demo && i === chat.messages.length - 1 && !busy && (
+              <button
+                className="icon"
+                onClick={() => void msgHandlers.current.submit(msgHandlers.current.connection, true)}
+                aria-label={T.regenerate}
+              >
+                <RotateCcw />
+              </button>
+            )}
+          </div>
+          {!chat.demo &&
+            personal.followUps &&
+            i === chat.messages.length - 1 &&
+            !busy &&
+            !!m.next?.length && (
+              <div className="follow-ups">
+                {m.next.map((q) => (
+                  <button
+                    key={q}
+                    onClick={() => void msgHandlers.current.submit(msgHandlers.current.connection, false, q)}
+                  >
+                    {q}
+                    <ArrowUpRight size={15} />
+                  </button>
+                ))}
+              </div>
+            )}
+        </article>
+      ),
+    )
+  }, [chat, busy, temp, editing, speaking, copiedIdx, personal.followUps, langChoice])
   const sidebar = (
     <>
       <div className="brand-row">
@@ -1381,7 +1741,7 @@ function App() {
             <p>{T.noChats}</p>
           </>
         ) : (
-          groupChats(chats).map((group) => (
+          chatGroups.map((group) => (
             <div key={group.label} className="recent-group">
               <h3>{group.label}</h3>
               {group.items.map((c) => (
@@ -1558,171 +1918,14 @@ function App() {
             >
               <section key={chat.id} className="column" aria-live="polite">
                 {(temp || chat.demo) && <p className="banner">{temp ? T.tempNote : T.demoNote}</p>}
-                {chat.messages.map((m, i) =>
-                  m.role === 'user' ? (
-                    <div key={i} className="user-turn">
-                      {!!(m.files?.length || m.imageNames?.length) && (
-                        <Cards
-                          preview={setLightbox}
-                          items={[
-                            ...(m.images?.map((p) => ({ name: p.name, image: p })) ??
-                              (m.imageNames ?? []).map((name) => ({ name }))),
-                            ...(m.files ?? []),
-                          ]}
-                        />
-                      )}
-                      {m.content && <div className="user">{m.content}</div>}
-                      {(!chat.demo && !busy) || m.content ? (
-                        <div className="user-actions">
-                          {m.content && (
-                            <button
-                              className={'icon edit' + (copiedIdx === i ? ' active' : '')}
-                              onClick={() => void copy(m.content, i, T.questionCopied)}
-                              aria-label={T.copyQuestion}
-                              title={T.copyQuestion}
-                            >
-                              {copiedIdx === i ? <Check /> : <Copy />}
-                            </button>
-                          )}
-                          {!chat.demo && !busy && (
-                            <button
-                              className="icon edit"
-                              onClick={() => void startEdit(i)}
-                              aria-label={T.editQuestion}
-                              title={T.editQuestion}
-                            >
-                              <Pencil />
-                            </button>
-                          )}
-                        </div>
-                      ) : null}
-                    </div>
-                  ) : (
-                    <article key={i}>
-                      <div className="byline">
-                        <img src="/mark.svg" alt="" />
-                        DGPT
-                        <small>
-                          {m.model}
-                          {m.durationMs != null && m.durationMs >= 200
-                            ? (m.model ? ' · ' : '') + T.elapsedSec((m.durationMs / 1000).toFixed(1))
-                            : ''}
-                        </small>
-                      </div>
-                      <Reply
-                        text={shown(m)}
-                        links={!m.sources?.length}
-                        at={m.at}
-                        use={
-                          chat.demo ? undefined : (part, body, action) => void useFile(part, m, body, action)
-                        }
-                      />
-                      {!!m.actions?.length && <ActionCards actions={m.actions} toast={toast} />}
-                      {!!m.links?.length && (
-                        <div className="campus-links">
-                          {m.links.map((id) => {
-                            const x = findService(id)
-                            return (
-                              x && (
-                                <a
-                                  key={id}
-                                  href={x.url}
-                                  target="_blank"
-                                  rel="noreferrer"
-                                  aria-label={T.openService(serviceName(x))}
-                                >
-                                  <School />
-                                  {serviceName(x)}
-                                  <ArrowUpRight />
-                                </a>
-                              )
-                            )
-                          })}
-                        </div>
-                      )}
-                      {!!m.sources?.length && (
-                        <div className="sources">
-                          <span>{T.sources}</span>
-                          {m.sources.map((src, j) => (
-                            <a key={src.url} href={src.url} target="_blank" rel="noreferrer" title={src.url}>
-                              <b>{j + 1}</b>
-                              <span>{src.title}</span>
-                              <small>{hostOf(src.url)}</small>
-                            </a>
-                          ))}
-                        </div>
-                      )}
-                      <div className="actions">
-                        <button
-                          className={'icon' + (copiedIdx === i ? ' active' : '')}
-                          onClick={() => void copy(flattenFiles(shown(m)), i)}
-                          aria-label={T.copyAnswer}
-                        >
-                          {copiedIdx === i ? <Check /> : <Copy />}
-                        </button>
-                        <button
-                          className={'icon' + (speaking === i ? ' active' : '')}
-                          onClick={() => speak(i, flattenFiles(shown(m), false))}
-                          aria-label={speaking === i ? T.stopReading : T.readAloud}
-                        >
-                          {speaking === i ? <VolumeX /> : <Volume2 />}
-                        </button>
-                        {!temp && !chat.demo && !busy && editing === null && (
-                          <button
-                            className="icon"
-                            onClick={() => branch(i)}
-                            aria-label={T.branch}
-                            title={T.branch}
-                          >
-                            <GitBranch />
-                          </button>
-                        )}
-                        <SaveMenu
-                          hasTable={/^\s*\|.*\|\s*$/m.test(m.content)}
-                          save={(kind, body) => void exportAnswer(kind, i, m, body)}
-                        />
-                        {!chat.demo && i === chat.messages.length - 1 && !busy && (
-                          <button
-                            className="icon"
-                            onClick={() => void submit(connection, true)}
-                            aria-label={T.regenerate}
-                          >
-                            <RotateCcw />
-                          </button>
-                        )}
-                      </div>
-                      {!chat.demo &&
-                        personal.followUps &&
-                        i === chat.messages.length - 1 &&
-                        !busy &&
-                        !!m.next?.length && (
-                          <div className="follow-ups">
-                            {m.next.map((q) => (
-                              <button key={q} onClick={() => void submit(connection, false, q)}>
-                                {q}
-                                <ArrowUpRight size={15} />
-                              </button>
-                            ))}
-                          </div>
-                        )}
-                    </article>
-                  ),
-                )}
-                {busy && extract(partial, true).content ? (
+                {renderedMessages}
+                {busy && streamingText ? (
                   <article className="streaming">
                     <div className="byline">
                       <img src="/mark.svg" alt="" />
                       DGPT<small>{connection.model}</small>
                     </div>
-                    <Reply
-                      streaming
-                      text={
-                        tool === 'web'
-                          ? withoutCitations(extract(partial, true).content)
-                          : extract(partial, true).content
-                      }
-                      links={tool !== 'web'}
-                    />
+                    <Reply streaming text={streamingText} links={tool !== 'web'} />
                   </article>
                 ) : (
                   busy && (
@@ -1813,6 +2016,7 @@ function App() {
             setTheme={setThemeChoice}
             textSize={{ value: textSize, change: setTextSize }}
             lock={native?.setLock ? { on: lockOn, change: changeLock } : undefined}
+            bgNotify={native?.setNotify ? { on: notifyOn, change: changeNotify } : undefined}
             voice={native?.loadVoices ? () => setScreen('voice') : undefined}
             usage={() => setScreen('usage')}
             place={{
@@ -1824,7 +2028,9 @@ function App() {
             mcp={{ count: personal.mcp?.filter((x) => x.on).length ?? 0, open: () => setScreen('mcp') }}
             language={{ choice: langChoice, open: () => setScreen('language') }}
             updateCheck={
-              native?.checkUpdate ? { checking: checkingUpdate, run: () => void runManualUpdateCheck() } : undefined
+              native?.checkUpdate
+                ? { checking: checkingUpdate, run: () => void runManualUpdateCheck() }
+                : undefined
             }
           />
         </Page>

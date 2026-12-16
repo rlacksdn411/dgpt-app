@@ -89,7 +89,12 @@ export function Composer({
   const latest = useRef(draft)
   latest.current = draft
   useLayoutEffect(() => {
-    const el = input.current!
+    const el = input.current
+    if (!el) return
+    if (!draft) {
+      el.style.height = ''
+      return
+    }
     el.style.height = 'auto'
     el.style.height = el.scrollHeight + 'px'
   }, [draft, input])

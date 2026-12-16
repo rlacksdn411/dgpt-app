@@ -9,6 +9,15 @@ export default defineConfig({
   build: { assetsInlineLimit: (file) => (file.endsWith('.woff2') ? false : undefined) },
   css: { postcss: { plugins: [darkTheme()] } },
   plugins: [
+    {
+      name: 'dgpt-katex-woff2',
+      enforce: 'pre',
+      transform(code, id) {
+        // Android 8+ WebView and all modern browsers support woff2; drop legacy woff/ttf fallbacks (~600KB).
+        if (!id.endsWith('katex.min.css')) return null
+        return code.replace(/,url\(fonts\/[^)]+\.(?:woff|ttf)\)\s*format\("[^"]+"\)/g, '')
+      },
+    },
     react(),
     {
       name: 'dgpt-cmaps',

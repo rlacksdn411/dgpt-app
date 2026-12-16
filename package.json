@@ -12,6 +12,8 @@
     "android": "bash android/build.sh"
   },
   "dependencies": {
+    "cfb": "^1.2.2",
+    "fflate": "^0.8.4",
     "katex": "^0.16.47",
     "lucide-react": "^1.91.0",
     "pdfjs-dist": "^4.10.38",

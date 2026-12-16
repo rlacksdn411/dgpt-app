@@ -2,6 +2,7 @@ import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type 
 import { createPortal } from 'react-dom'
 import {
   ArrowLeft,
+  Bell,
   Download,
   Plus,
   ChartColumn,
@@ -67,7 +68,7 @@ export function Modal({ title, children, close }: { title: string; children: Rea
     if (closing) return
     if (matchMedia('(prefers-reduced-motion: reduce)').matches) return close()
     setClosing(true)
-    setTimeout(close, 160)
+    setTimeout(close, 120)
   }
   return (
     <dialog
@@ -714,6 +715,7 @@ export function Settings({
   setTheme,
   textSize,
   lock,
+  bgNotify,
   voice,
   usage,
   language,
@@ -730,6 +732,7 @@ export function Settings({
   setTheme: (t: Theme) => void
   textSize: { value: TextSize; change: (s: TextSize) => void }
   lock?: { on: boolean; change: (on: boolean) => void }
+  bgNotify?: { on: boolean; change: (on: boolean) => void }
   voice?: () => void
   usage: () => void
   language: { choice: LangChoice; open: () => void }
@@ -841,6 +844,15 @@ export function Settings({
             <span className="grow">{T.voice}</span>
             <ChevronRight className="chevron" />
           </button>
+        )}
+        {bgNotify && (
+          <Toggle
+            icon={<Bell />}
+            label={T.bgNotify}
+            hint={T.bgNotifyHint}
+            on={bgNotify.on}
+            change={bgNotify.change}
+          />
         )}
         <button aria-haspopup="menu" aria-expanded={!!placeAt} onClick={(e) => setPlaceAt(anchor(e))}>
           <MapPin />
@@ -1263,13 +1275,7 @@ export function UsageView() {
   )
 }
 
-export function UpdateView({
-  info,
-  later,
-}: {
-  info: UpdateInfo
-  later: () => void
-}) {
+export function UpdateView({ info, later }: { info: UpdateInfo; later: () => void }) {
   return (
     <div className="update-modal">
       <div className="update-badge">

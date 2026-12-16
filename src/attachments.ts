@@ -5,9 +5,9 @@ export type Attachment = { name: string; text?: string; image?: Picture }
 export const maxFiles = 10
 export const textLimit = 500 * 1024
 export const accept =
-  '.txt,.md,.csv,.json,.log,.pdf,.docx,.pptx,.xlsx,.hwpx,image/jpeg,image/png,image/webp,image/gif,image/heic,image/heif'
+  '.txt,.md,.csv,.json,.log,.pdf,.docx,.pptx,.xlsx,.hwpx,.hwp,image/jpeg,image/png,image/webp,image/gif,image/heic,image/heif'
 const officeName = /\.(docx|pptx|xlsx|hwpx)$/i
-const oldName = /\.(doc|ppt|xls|hwp)$/i
+const oldName = /\.(doc|ppt|xls)$/i
 const textFile = /\.(txt|md|csv|json|log)$/i
 const pdfFile = /\.pdf$/i
 // Photos are scaled down so ten still fit in one 10 MiB gateway request.
@@ -34,6 +34,18 @@ export async function readAttachment(f: File): Promise<Attachment> {
     }
     if (!text) throw Error('emptydoc:' + f.name)
     return { name: f.name, text: limit(text, f.name) }
+  }
+  if (/\.hwp$/i.test(f.name)) {
+    const signature = new Uint8Array(await f.slice(0, 2).arrayBuffer())
+    // Some official .hwp downloads are HWPX archives with the old suffix.
+    if (signature[0] === 0x50 && signature[1] === 0x4b) return readAttachment(new File([f], f.name + 'x'))
+    if (signature[0] !== 0xd0 || signature[1] !== 0xcf) throw Error('old:' + f.name)
+    try {
+      const { hwpText } = await import('./hwp')
+      return { name: f.name, text: limit(await hwpText(f), f.name) }
+    } catch {
+      throw Error('broken:' + f.name)
+    }
   }
   if (oldName.test(f.name)) throw Error('old:' + f.name)
   if (!textFile.test(f.name)) throw Error('type')

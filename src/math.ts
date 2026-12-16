@@ -1,5 +1,29 @@
+export const hasMath = (source: string) => /\$|\\[()[\]]/.test(source)
+
+export type MathPlugins = {
+  remarkMath: typeof import('remark-math').default
+  rehypeKatex: typeof import('rehype-katex').default
+}
+let loadedMath: MathPlugins | null = null
+let loadingMath: Promise<MathPlugins> | null = null
+
+export const peekMath = () => loadedMath
+export function loadMath(): Promise<MathPlugins> {
+  if (loadedMath) return Promise.resolve(loadedMath)
+  loadingMath ??= Promise.all([
+    import('remark-math'),
+    import('rehype-katex'),
+    import('katex/dist/katex.min.css'),
+  ]).then(([rm, rk]) => {
+    loadedMath = { remarkMath: rm.default, rehypeKatex: rk.default }
+    return loadedMath
+  })
+  return loadingMath
+}
+
 // Normalize common model delimiters for remark-math without changing code examples.
 export function mathMarkdown(source: string) {
+  if (!hasMath(source)) return source
   return source.replace(
     /^(?:```|~~~)[^\n]*\n[\s\S]*?(?:^(?:```|~~~)[ \t]*$|(?![\s\S]))|`+[^`\n]+`+|\\\[([\s\S]*?)\\\]|\\\((.+?)\\\)|(?<!\\)\$\$([\s\S]*?)\$\$|(?<!\\)\$[^$\s\n](?:[^$\n]*?[^$\s\n])?\$(?!\d)|(?<!\\)\$(?=\d[\d,.]*(?:\s|$))/gm,
     (token, block, inline, display) => {

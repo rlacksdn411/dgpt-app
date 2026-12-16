@@ -37,7 +37,7 @@ cp "$ROOT/public/icon-512.png" res/drawable-nodpi/icon.png
 "$TOOLS/aapt2" compile --dir res -o res.zip
 "$TOOLS/aapt2" link -o base.apk -I "$TOOLS/android.jar" --manifest "$ROOT/android/AndroidManifest.xml" \
     --version-code 39 --version-name 2.2.1 -A "$ROOT/dist" res.zip
-javac --release 11 -encoding UTF-8 -cp "$TOOLS/android.jar" -d classes "$ROOT/android/MainActivity.java" "$ROOT/android/CaptureProvider.java" "$ROOT/android/McpTest.java"
+javac --release 11 -encoding UTF-8 -cp "$TOOLS/android.jar" -d classes "$ROOT/android/MainActivity.java" "$ROOT/android/CaptureProvider.java" "$ROOT/android/McpTest.java" "$ROOT/android/InferenceService.java" "$ROOT/android/CampusHttp.java"
 java -cp "$TOOLS/r8.jar" com.android.tools.r8.D8 --min-api 26 --lib "$TOOLS/android.jar" --output . classes/kr/dgpt/mobile/*.class
 zip -q base.apk classes.dex
 java -cp "$TOOLS/apksig.jar" "$ROOT/android/Sign.java" "$STORE" base.apk DGPT.apk
