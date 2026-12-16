@@ -16,6 +16,7 @@
 
 <p align="center">
   <a href="https://github.com/rlacksdn411/dgpt-app/releases/latest">최신 APK 다운로드</a> ·
+  <a href="docs/DGPT-API-연결-가이드.pdf">API 연결 가이드 (PDF)</a> ·
   <a href="STUDENTS.md">학생용 사용 안내</a>
 </p>
 
@@ -29,7 +30,7 @@
 Android 8.0 이상 스마트폰과 인터넷 연결만 있으면 됩니다.
 
 1. **[최신 Releases](https://github.com/rlacksdn411/dgpt-app/releases/latest)**에서 `DGPT.apk`를 내려받아 설치합니다. *(기존 버전이 있으면 바로 덮어쓰기 업데이트됩니다.)*
-2. **[대구대 D-GPT](https://gpt.daegu.ac.kr/user/gpt-main)** 로그인 후 **API키발급 → 새 API키발급**에서 본인 개인 API 키를 발급합니다.
+2. **[대구대 D-GPT](https://gpt.daegu.ac.kr/user/gpt-main)** 로그인 후 **API키관리 → 새 API키발급**에서 본인 개인 API 키를 발급합니다. *(화면 캡처로 따라 하기: **[API 연결 가이드 (PDF)](docs/DGPT-API-연결-가이드.pdf)**)*
 3. 앱 오른쪽 위 **API 연결**에 키를 붙여 넣고 **모델 불러오기**를 누른 뒤, GPT 또는 Claude 모델을 선택해 바로 대화를 시작합니다.
 
 *(학교 게이트웨이가 브라우저 CORS를 허용하지 않아 웹 브라우저와 iPhone Safari에서는 예시 대화만 볼 수 있으며, 실제 AI 대화는 Android 앱에서만 동작합니다.)*
