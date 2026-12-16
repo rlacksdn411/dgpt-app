@@ -17,7 +17,7 @@ import {
 } from 'lucide-react'
 import { native, type Effort, type Picture } from './gateway'
 
-import { overlay } from './dialogs'
+import { overlay } from './overlay'
 import { Cards } from './chips'
 import { accept, maxFiles, type Attachment } from './attachments'
 export type { Attachment }

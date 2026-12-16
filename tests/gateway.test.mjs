@@ -72,12 +72,12 @@ test('three protocols retain history and strip local metadata', async () => {
     /너무 커요/,
   )
   assert.throws(() => parseAnswer(200, '<html>'))
-  const { applyLanguage } = await import('../src/i18n.ts')
-  applyLanguage('en')
+  const { loadLanguage } = await import('../src/i18n.ts')
+  await loadLanguage('en')
   try {
     assert.throws(() => parseAnswer(200, '{}'), /Couldn't read the answer/)
   } finally {
-    applyLanguage('ko')
+    await loadLanguage('ko')
   }
 })
 test('only selectable models can be used, Claude always goes to Messages', async () => {

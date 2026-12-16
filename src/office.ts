@@ -2,8 +2,28 @@
 // XML, so the phone unpacks them with the browser's own DecompressionStream; no
 // library and no server. Only text is read: pictures, charts and layout are not.
 
-// Each part may unpack to at most this much, so a crafted file cannot fill memory.
-const partLimit = 40 * 1024 * 1024
+import { textLimit } from './attachments'
+
+const partLimit = 12 * 1024 * 1024
+const documentLimit = 24 * 1024 * 1024
+const maxSections = 200
+const encoder = new TextEncoder()
+
+class Lines {
+  private lines: string[] = []
+  private left = textLimit
+
+  push(line: string) {
+    if (line.length > this.left) throw Error('size')
+    this.left -= encoder.encode(line).length + 1
+    if (this.left < 0) throw Error('size')
+    this.lines.push(line)
+  }
+
+  join(separator: string) {
+    return this.lines.join(separator)
+  }
+}
 
 type Entry = { name: string; method: number; size: number; offset: number; packed: number }
 
@@ -17,12 +37,14 @@ function entries(buf: ArrayBuffer): Entry[] {
     }
   if (end < 0) throw Error('broken')
   const count = view.getUint16(end + 10, true)
+  if (count > 1024) throw Error('size')
   let at = view.getUint32(end + 16, true)
   const list: Entry[] = []
   const names = new TextDecoder()
   for (let n = 0; n < count; n++) {
     if (at + 46 > buf.byteLength || view.getUint32(at, true) !== 0x02014b50) throw Error('broken')
     const nameLength = view.getUint16(at + 28, true)
+    if (nameLength > 1024) throw Error('size')
     const extraLength = view.getUint16(at + 30, true)
     const commentLength = view.getUint16(at + 32, true)
     if (at + 46 + nameLength + extraLength + commentLength > buf.byteLength) throw Error('broken')
@@ -45,7 +67,10 @@ async function unpack(buf: ArrayBuffer, e: Entry): Promise<string> {
   const start = e.offset + 30 + view.getUint16(e.offset + 26, true) + view.getUint16(e.offset + 28, true)
   if (start + e.packed > buf.byteLength) throw Error('broken')
   const data = new Uint8Array(buf, start, e.packed)
-  if (e.method === 0) return new TextDecoder().decode(data)
+  if (e.method === 0) {
+    if (e.packed !== e.size) throw Error('broken')
+    return new TextDecoder().decode(data)
+  }
   if (e.method !== 8) throw Error('broken')
   // Enforce partLimit on actual inflated bytes, not just the untrusted ZIP header size.
   const reader = new Blob([data]).stream().pipeThrough(new DecompressionStream('deflate-raw')).getReader()
@@ -56,7 +81,7 @@ async function unpack(buf: ArrayBuffer, e: Entry): Promise<string> {
       const { value, done } = await reader.read()
       if (done) break
       total += value.byteLength
-      if (total > partLimit) {
+      if (total > e.size) {
         await reader.cancel()
         throw Error('size')
       }
@@ -65,6 +90,7 @@ async function unpack(buf: ArrayBuffer, e: Entry): Promise<string> {
   } finally {
     reader.releaseLock()
   }
+  if (total !== e.size) throw Error('broken')
   const out = new Uint8Array(total)
   let at = 0
   for (const c of chunks) {
@@ -76,16 +102,28 @@ async function unpack(buf: ArrayBuffer, e: Entry): Promise<string> {
 
 class Zip {
   private list: Entry[]
+  private left = documentLimit
   constructor(private buf: ArrayBuffer) {
     this.list = entries(buf)
   }
   names(pattern: RegExp) {
-    return this.list.filter((e) => pattern.test(e.name)).map((e) => e.name)
+    const names = this.list.filter((e) => pattern.test(e.name)).map((e) => e.name)
+    if (names.length > maxSections) throw Error('size')
+    return names
   }
   async xml(name: string) {
     const e = this.list.find((x) => x.name === name)
     if (!e) return null
-    const doc = new DOMParser().parseFromString(await unpack(this.buf, e), 'application/xml')
+    // Count each read, including repeated references to the same part.
+    if (e.size > this.left) throw Error('size')
+    this.left -= e.size
+    const xml = await unpack(this.buf, e)
+    // XML 1.0 forbids NUL; rejecting it also blocks encoding tricks around DTD checks.
+    if (xml.includes('\u0000') || /<!DOCTYPE|<!ENTITY/i.test(xml)) throw Error('broken')
+    let tags = 0
+    for (let i = xml.indexOf('<'); i >= 0; i = xml.indexOf('<', i + 1))
+      if (++tags > 350000) throw Error('size')
+    const doc = new DOMParser().parseFromString(xml, 'application/xml')
     if (doc.getElementsByTagName('parsererror').length) throw Error('broken')
     return doc
   }
@@ -104,7 +142,7 @@ async function docx(zip: Zip) {
   const doc = await zip.xml('word/document.xml')
   if (!doc) throw Error('broken')
   const body = all(doc, 'body')[0]
-  const out: string[] = []
+  const out = new Lines()
   const para = (p: Element) => {
     let text = ''
     for (const el of p.getElementsByTagName('*'))
@@ -137,7 +175,7 @@ async function docx(zip: Zip) {
 
 // PowerPoint: each slide's text, then its speaker notes.
 async function pptx(zip: Zip) {
-  const out: string[] = []
+  const out = new Lines()
   const slides = zip.names(/^ppt\/slides\/slide\d+\.xml$/).sort(byNumber)
   for (const [i, name] of slides.entries()) {
     const slide = await zip.xml(name)
@@ -195,10 +233,13 @@ async function xlsx(zip: Zip) {
         path: 'xl/' + (targets.get(attr(s, 'id')) ?? '').replace(/^\/?xl\//, ''),
       }))
     : zip.names(/^xl\/worksheets\/sheet\d+\.xml$/).map((path, i) => ({ name: 'Sheet' + (i + 1), path }))
+  if (sheets.length > maxSections) throw Error('size')
+  // Charge expanded shared strings and blank columns before building each row.
+  let cellBudget = textLimit
   const col = (ref: string) =>
     [...(ref.match(/^[A-Z]+/)?.[0] ?? 'A')].reduce((n, c) => n * 26 + c.charCodeAt(0) - 64, 0) - 1
   const csv = (v: string) => (/[",\n]/.test(v) ? '"' + v.replace(/"/g, '""') + '"' : v)
-  const out: string[] = []
+  const out = new Lines()
   for (const sheet of sheets) {
     const doc = await zip.xml(sheet.path)
     if (!doc) continue
@@ -221,8 +262,11 @@ async function xlsx(zip: Zip) {
                   : 'FALSE'
                 : raw
         const at = col(attr(c, 'r') ?? '')
-        while (cells.length < at) cells.push('')
-        cells[at] = csv(value)
+        if (at >= 16384 || value.length > cellBudget) throw Error('size')
+        const field = csv(value)
+        cellBudget -= encoder.encode(field).length + Math.max(1, at - cells.length + 1)
+        if (cellBudget < 0) throw Error('size')
+        cells[at] = field
       }
       if (cells.some(Boolean)) lines.push(cells.join(','))
     }
@@ -233,7 +277,7 @@ async function xlsx(zip: Zip) {
 
 // Hancom HWPX: paragraphs of every section, in order (table cells included).
 async function hwpx(zip: Zip) {
-  const out: string[] = []
+  const out = new Lines()
   for (const name of zip.names(/^Contents\/section\d+\.xml$/).sort(byNumber)) {
     const doc = await zip.xml(name)
     if (!doc) continue

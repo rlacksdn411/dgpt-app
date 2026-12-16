@@ -276,7 +276,7 @@ export const validMcpUrl = (url: string) => {
       !u.hash &&
       !u.port &&
       /^[a-z0-9.-]+\.[a-z]{2,}$/i.test(u.hostname) &&
-      !/\.(local|localhost|internal)$/i.test(u.hostname)
+      !/\.(local|localhost|internal|home|lan|arpa|invalid|test|onion)$/i.test(u.hostname)
     )
   } catch {
     return false
@@ -566,6 +566,7 @@ export function makeRequest(
 }
 type Native = {
   noticePage?(id: string, path: string): void
+  fetchUrl?(id: string, url: string): void
   testMcp?(id: string, url: string): void
   checkUpdate?(id: string): void
   background(): void
@@ -574,8 +575,8 @@ type Native = {
   cancel(id: string): void
   getConfig(): string
   setConfig(json: string): boolean
-  wrapKey?(raw: string): string
-  unwrapKey?(wrapped: string): string
+  wrapKey?(raw: string): string | null
+  unwrapKey?(wrapped: string): string | null
   listen?(): void
   speak?(text: string): void
   silence?(): void
@@ -618,6 +619,7 @@ type Native = {
 declare global {
   interface Window {
     DGPTNative?: Native
+    DGPTBridge?: Record<string, (...args: unknown[]) => unknown>
     dgptResult?: (id: string, status: number, text: string) => void
     dgptLocated?: (json: string | null) => void
     dgptChunk?: (id: string, lines: string) => void
@@ -633,7 +635,25 @@ declare global {
     dgptSaved?: (state: 'ok' | 'fail' | 'cancel') => void
   }
 }
-export const native = typeof window !== 'undefined' ? window.DGPTNative : undefined
+function bindNative(): Native | undefined {
+  if (typeof window === 'undefined') return
+  const bridge = window.DGPTBridge
+  if (!bridge)
+    return location.origin === 'https://appassets.androidplatform.net' ? undefined : window.DGPTNative
+  if (window.top !== window || location.origin !== 'https://appassets.androidplatform.net') return
+  const meta = document.querySelector<HTMLMetaElement>('meta[name="dgpt-bridge"]')
+  const ticket = meta?.content
+  meta?.remove()
+  if (!ticket || !/^[0-9a-f-]{36}$/.test(ticket)) throw Error('Missing native binding')
+  // Keep the ticket in this module. Only the main Android document receives it.
+  return new Proxy({} as Native, {
+    get(_, name) {
+      if (typeof name !== 'string' || typeof bridge[name] !== 'function') return
+      return (...args: unknown[]) => bridge[name](ticket, ...args)
+    },
+  })
+}
+export const native = bindNative()
 type Pending = { done: (status: number, text: string) => void; chunk: (lines: string) => void }
 const pending = new Map<string, Pending>()
 if (native) {
@@ -660,6 +680,37 @@ export function readNoticePage(path: string, signal: AbortSignal) {
     signal.addEventListener('abort', cancel)
     try {
       native.noticePage(id, path)
+    } catch {
+      finish(0, '')
+    }
+  })
+}
+
+export function readWebUrl(url: string, signal: AbortSignal) {
+  return new Promise<{ url: string; type: string; body: string }>((resolve, reject) => {
+    if (signal.aborted || !native?.fetchUrl) return reject(Error())
+    const id = crypto.randomUUID()
+    const finish = (status: number, text: string) => {
+      pending.delete(id)
+      clearTimeout(timer)
+      signal.removeEventListener('abort', cancel)
+      if (status === 200) {
+        try {
+          resolve(JSON.parse(text))
+        } catch {
+          reject(Error())
+        }
+      } else reject(Error())
+    }
+    const cancel = () => {
+      finish(0, '')
+      native.cancel(id)
+    }
+    const timer = window.setTimeout(cancel, 14000)
+    pending.set(id, { done: finish, chunk: () => {} })
+    signal.addEventListener('abort', cancel)
+    try {
+      native.fetchUrl(id, url)
     } catch {
       finish(0, '')
     }
@@ -857,10 +908,11 @@ async function run(
   controller: AbortController,
   personal?: Personal,
   onText?: (text: string) => void,
+  taskRule?: string,
 ) {
   const stream = Boolean(onText && native?.stream)
   const reader = new StreamReader(onText)
-  const req = makeRequest(config, messages, style, mode, { stream, personal })
+  const req = makeRequest(config, messages, style, mode, { stream, personal, taskRule })
   const { status, text, streamed } = await send(req, controller, stream ? reader : undefined)
   if (!streamed) {
     report(config.model, usageOf(text))
@@ -1059,10 +1111,30 @@ export async function ask(
       }
     }
   }
+  // Read public HTTPS links pasted directly by the user (e.g., GitHub repos/files, web docs).
+  let linkSources: Source[] = []
+  let linkTaskRule = ''
+  if (native?.fetchUrl && last && /https:\/\//i.test(last.content)) {
+    const { extractUrls, linkRule, readLinks } = await import('./weblink')
+    const urls = extractUrls(last.content)
+    if (urls.length) {
+      onTool?.('web')
+      const fetched = await readLinks(urls, (u) => readWebUrl(u, controller.signal))
+      if (fetched.files.length) {
+        messages = [
+          ...messages.slice(0, -1),
+          { ...last, files: [...(last.files ?? []), ...fetched.files] },
+        ]
+        linkSources = fetched.sources
+        linkTaskRule = linkRule
+      }
+    }
+  }
   const finish = (r: Awaited<ReturnType<typeof run>>, mode: Mode): Answer => {
     const out = extract(r.content)
-    const sources = r.sources.filter((s) => !isSchoolHome(s.url))
-    const content = sources.length !== r.sources.length ? withoutCitations(out.content) : out.content
+    const merged = [...linkSources, ...r.sources.filter((s) => !linkSources.some((l) => l.url === s.url))]
+    const sources = merged.filter((s) => !isSchoolHome(s.url))
+    const content = sources.length !== merged.length ? withoutCitations(out.content) : out.content
     const actions = wantsAction(last?.content ?? '') ? (r.drafts.length ? r.drafts : out.actions) : []
     return {
       ...out,
@@ -1071,6 +1143,12 @@ export async function ask(
       sources,
       mode,
     }
+  }
+  if (linkTaskRule) {
+    // Untrusted external link text must never invoke external MCP tools.
+    const safePersonal = personal?.mcp?.length ? { ...personal, mcp: [] } : personal
+    const rule = [styles[style]?.prompt, linkTaskRule].filter(Boolean).join('\n')
+    return finish(await run(config, messages, style, 'plain', controller, safePersonal, onText, rule), 'web')
   }
   const pictures = messages.some((m) => m.images?.some((p) => p.data))
   const tools = canSearch(config.model) && !pictures

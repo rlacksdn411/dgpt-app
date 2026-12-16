@@ -49,20 +49,36 @@ const b64 = (bytes: Uint8Array) => {
 }
 const unb64 = (s: string): Uint8Array<ArrayBuffer> => Uint8Array.from(atob(s), (c) => c.charCodeAt(0))
 
+// null means the page is temporarily locked; "" means the bridge refused the ticket.
+// "!" means the Keystore could not wrap/unwrap the vault key (corrupted or lost key).
+async function withUnlock(run: () => string | null): Promise<string> {
+  let value = run()
+  while (value === null) {
+    await new Promise<void>((resolve) =>
+      window.addEventListener('dgpt-unlocked', () => resolve(), { once: true }),
+    )
+    value = run()
+  }
+  return value
+}
+
 async function createKey(): Promise<CryptoKey> {
-  if (native?.wrapKey && native.unwrapKey) {
+  const bridge = native
+  if (bridge?.wrapKey && bridge.unwrapKey) {
     const wrapped = await get<string>('meta', 'wrapped')
     if (wrapped) {
-      const raw = native.unwrapKey(wrapped)
-      if (!raw) throw Error('locked')
+      const raw = await withUnlock(() => bridge.unwrapKey!(wrapped))
+      if (raw === '!') throw Error('keystore')
+      if (!raw) throw Error('unavailable')
       const bytes = unb64(raw)
       const key = await crypto.subtle.importKey('raw', bytes, 'AES-GCM', false, ['encrypt', 'decrypt'])
       bytes.fill(0)
       return key
     }
     const bytes = crypto.getRandomValues(new Uint8Array(32))
-    const sealed = native.wrapKey(b64(bytes))
-    if (!sealed) throw Error('keystore')
+    const sealed = await withUnlock(() => bridge.wrapKey!(b64(bytes)))
+    if (sealed === '!') throw Error('keystore')
+    if (!sealed) throw Error('unavailable')
     const key = await crypto.subtle.importKey('raw', bytes, 'AES-GCM', false, ['encrypt', 'decrypt'])
     bytes.fill(0)
     await put('meta', 'wrapped', sealed)
@@ -75,7 +91,11 @@ async function createKey(): Promise<CryptoKey> {
   await put('meta', 'key', key)
   return key
 }
-const key = () => (keyPromise ??= createKey())
+const key = () =>
+  (keyPromise ??= createKey().catch((err) => {
+    keyPromise = null
+    throw err
+  }))
 
 async function seal(bytes: Uint8Array<ArrayBuffer>): Promise<Sealed> {
   const iv = crypto.getRandomValues(new Uint8Array(12))
@@ -216,11 +236,25 @@ export async function loadPersonal(): Promise<Personal> {
   }
   return { ...defaultPersonal, ...saved }
 }
+// Serialize personal settings separately from chat/image writes and coalesce rapid toggles.
+let personalQueue: Promise<unknown> = Promise.resolve()
+let pendingPersonal: Personal | null = null
+let personalFlush: Promise<void> | null = null
 export function savePersonal(p: Personal): Promise<void> {
-  const run = queue.then(async () => {
-    await put('meta', 'personal', await seal(encode(JSON.stringify(p))))
+  pendingPersonal = p
+  if (personalFlush) return personalFlush
+  personalFlush = personalQueue.then(async () => {
+    while (pendingPersonal) {
+      const next = pendingPersonal
+      pendingPersonal = null
+      await put('meta', 'personal', await seal(encode(JSON.stringify(next))))
+    }
   })
-  queue = run.catch(() => {})
+  const run = personalFlush
+  personalQueue = run.catch(() => {})
+  void run.finally(() => {
+    if (personalFlush === run) personalFlush = null
+  })
   return run
 }
 
@@ -228,6 +262,8 @@ export async function wipe() {
   keyPromise = null
   stored = null
   written = new Map()
+  pendingPersonal = null
+  personalFlush = null
   const d = await db()
   d.close()
   database = null

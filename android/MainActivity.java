@@ -41,7 +41,9 @@ public final class MainActivity extends Activity {
     private ValueCallback<Uri[]> selection;
     private final ConcurrentHashMap<String,HttpsURLConnection> calls = new ConcurrentHashMap<>();
     private Uri capture;
-    private Intent shared;
+    private volatile Intent shared;
+    private Intent incoming;
+    private android.app.AlertDialog sharePrompt;
     private TextToSpeech tts;
     private boolean ttsReady, usingNetwork;
     // Document export: the off-screen page being printed, and a file waiting for its place.
@@ -85,19 +87,22 @@ public final class MainActivity extends Activity {
     private volatile String apiKey = "";
     // App lock: cover the page until the user passes the phone's biometric/PIN check.
     private View cover;
-    private boolean locked, away;
-    private long hiddenAt;
+    private volatile boolean locked;
+    private boolean authenticating, promptOnResume, pageStarted, stopped;
+    private final String ticket = java.util.UUID.randomUUID().toString();
+    private volatile boolean trustedPage;
     private Runnable afterAuth, authFailed;
     // Background inference & completion notification state.
     private volatile boolean foreground = true, inferring;
     private volatile String inferringTitle = "";
-    private String pendingOpenChat;
+    private volatile String pendingOpenChat;
 
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
         // Start in the theme the page used last time, so a dark app never flashes white.
         SharedPreferences look = getSharedPreferences("theme", MODE_PRIVATE);
         dark = look.getBoolean("system", true) ? night() : look.getBoolean("dark", false);
+        protectWindow(lockOn());
         web = new WebView(this);
         web.setOverScrollMode(View.OVER_SCROLL_NEVER);
         accept(getIntent());
@@ -131,13 +136,27 @@ public final class MainActivity extends Activity {
             @Override public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
                 Uri url = request.getUrl();
                 String path = url.getPath();
-                if (url.toString().startsWith(ORIGIN + "/") && path != null && !path.contains("..")) {
-                    if (path.equals("/")) path = "/index.html";
+                boolean local = url.toString().startsWith(ORIGIN + "/") && "GET".equals(request.getMethod());
+                if (local && request.isForMainFrame() && (ORIGIN + "/").equals(url.toString())) {
+                    // Bind the bridge to the packaged top-level document only. Subrequests never receive the ticket.
+                    try (InputStream in = getAssets().open("index.html")) {
+                        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+                        byte[] buf = new byte[4096];
+                        for (int n; (n = in.read(buf)) != -1;) bytes.write(buf, 0, n);
+                        String html = bytes.toString("UTF-8").replace("__DGPT_TICKET__", ticket);
+                        return new WebResourceResponse("text/html", "UTF-8", 200, "OK",
+                            java.util.Collections.singletonMap("Cache-Control", "no-store"),
+                            new ByteArrayInputStream(html.getBytes(StandardCharsets.UTF_8)));
+                    } catch (IOException ignored) {}
+                }
+                if (local && !request.isForMainFrame() && path != null && !path.contains("..")) {
                     String mime = path.endsWith(".js") || path.endsWith(".mjs") ? "text/javascript" : path.endsWith(".css") ? "text/css" :
                         path.endsWith(".svg") ? "image/svg+xml" : path.endsWith(".webp") ? "image/webp" :
                         path.endsWith(".png") ? "image/png" : path.endsWith(".woff2") ? "font/woff2" :
                         path.endsWith(".webmanifest") ? "application/manifest+json" :
-                        path.endsWith(".bcmap") ? "application/octet-stream" : "text/html";
+                        path.equals("/licenses.txt") ? "text/plain" :
+                        path.endsWith(".bcmap") ? "application/octet-stream" : null;
+                    if (mime == null) return new WebResourceResponse("text/plain","UTF-8",403,"Blocked",null,null);
                     try {
                         return new WebResourceResponse(mime, mime.startsWith("text/") ? "UTF-8" : null,
                             getAssets().open(path.substring(1)));
@@ -145,10 +164,16 @@ public final class MainActivity extends Activity {
                 }
                 return new WebResourceResponse("text/plain","UTF-8",403,"Blocked",null,null);
             }
+            @Override public void onPageStarted(WebView view, String url, android.graphics.Bitmap icon) {
+                if (!(ORIGIN + "/").equals(url)) {
+                    trustedPage = false;
+                    view.removeJavascriptInterface("DGPTBridge");
+                    view.stopLoading();
+                }
+            }
             @Override public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
                 Uri url = request.getUrl();
-                if (request.hasGesture() && "https".equals(url.getScheme())) {
-                    away = true;
+                if (trustedPage && !locked && request.isForMainFrame() && request.hasGesture() && "https".equals(url.getScheme())) {
                     try { startActivity(new Intent(Intent.ACTION_VIEW, url)); } catch (Exception ignored) {}
                 }
                 return true;
@@ -156,6 +181,7 @@ public final class MainActivity extends Activity {
         });
         web.setWebChromeClient(new WebChromeClient() {
             @Override public boolean onShowFileChooser(WebView view, ValueCallback<Uri[]> cb, FileChooserParams params) {
+                if (locked || !trustedPage) return false;
                 if (selection != null) selection.onReceiveValue(null);
                 selection = cb;
                 boolean many = params.getMode() == FileChooserParams.MODE_OPEN_MULTIPLE;
@@ -180,13 +206,22 @@ public final class MainActivity extends Activity {
                     pick = new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*")
                         .putExtra(Intent.EXTRA_ALLOW_MULTIPLE, many);
                 }
-                away = true;
-                try { startActivityForResult(pick, 1); }
-                catch (Exception e) { selection = null; capture = null; cb.onReceiveValue(null); }
+                try {
+                    startActivityForResult(pick, 1);
+                } catch (Exception e) {
+                    selection = null;
+                    capture = null;
+                    cb.onReceiveValue(null);
+                }
                 return true;
             }
         });
-        web.addJavascriptInterface(new Bridge(), "DGPTNative");
+        if (!locked) startPage();
+    }
+    private void startPage() {
+        if (pageStarted) return;
+        pageStarted = trustedPage = true;
+        web.addJavascriptInterface(new Bridge(), "DGPTBridge");
         web.loadUrl(ORIGIN + "/");
     }
 
@@ -287,11 +322,9 @@ public final class MainActivity extends Activity {
     // Hands a phone action to the app that does it (clock, calendar, maps).
     private boolean launch(Intent i) {
         try {
-            away = true;
             startActivity(i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
             return true;
         } catch (Exception e) {
-            away = false;
             return false;
         }
     }
@@ -311,7 +344,7 @@ public final class MainActivity extends Activity {
             return;
         }
         if (code == 3) {
-            if (result == RESULT_OK) authOk(); else authNo();
+            if (result == RESULT_OK) authOk(true); else authNo();
             return;
         }
         if (code == 2) {
@@ -325,6 +358,7 @@ public final class MainActivity extends Activity {
             java.util.ArrayList<Uri> uris = new java.util.ArrayList<>();
             if (capture != null) {
                 if (result == RESULT_OK && CaptureProvider.size(this, capture) > 0) uris.add(capture);
+                else clearCaptures();
                 capture = null;
             } else if (result == RESULT_OK && data != null) {
                 android.content.ClipData clip = data.getClipData();
@@ -339,18 +373,46 @@ public final class MainActivity extends Activity {
     @Override protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
         accept(intent);
+        deliverIncoming();
+    }
+    private void deliverIncoming() {
+        if (locked || !foreground || !trustedPage || isDestroyed()) return;
+        if (pendingOpenChat != null)
+            web.evaluateJavascript("if(window.dgptOpenChat) dgptOpenChat(" + JSONObject.quote(pendingOpenChat) + ")", null);
         if (shared != null) web.evaluateJavascript("window.dgptShared && dgptShared()", null);
-        if (pendingOpenChat != null && web != null && !isDestroyed()) {
-            String cid = pendingOpenChat;
-            pendingOpenChat = null;
-            web.evaluateJavascript("window.dgptOpenChat && dgptOpenChat(" + JSONObject.quote(cid) + ")", null);
+        if (incoming == null || sharePrompt != null) return;
+        Intent candidate = incoming;
+        String message;
+        switch (lang()) {
+            case "ko": message = "다른 앱에서 공유한 내용을 읽고 대화에 첨부할까요? 전송하려면 보내기를 눌러야 해요."; break;
+            case "ja": message = "他のアプリから共有された内容を読み取り、下書きに追加しますか？"; break;
+            case "zh": message = "读取其他应用分享的内容并添加到草稿中吗？"; break;
+            case "vi": message = "Đọc và thêm nội dung được chia sẻ từ ứng dụng khác vào bản nháp?"; break;
+            default: message = "Read content shared by another app and add it to your draft?";
         }
+        sharePrompt = new android.app.AlertDialog.Builder(this).setMessage(message)
+            .setNegativeButton(android.R.string.cancel, null)
+            .setPositiveButton(android.R.string.ok, (dialog, which) -> {
+                if (locked || !foreground || incoming != candidate) return;
+                shared = candidate;
+                web.evaluateJavascript("window.dgptShared && dgptShared()", null);
+            }).create();
+        sharePrompt.setOnDismissListener(dialog -> {
+            sharePrompt = null;
+            if (stopped) return;
+            if (incoming == candidate) incoming = null;
+            else if (incoming != null) deliverIncoming();
+        });
+        sharePrompt.show();
     }
     // Text, photos and PDFs shared from other apps wait here until the page takes them.
     private void accept(Intent intent) {
         if (intent == null) return;
         String action = intent.getAction();
-        if (Intent.ACTION_SEND.equals(action) || Intent.ACTION_SEND_MULTIPLE.equals(action)) shared = intent;
+        if (Intent.ACTION_SEND.equals(action) || Intent.ACTION_SEND_MULTIPLE.equals(action)) {
+            incoming = intent;
+            if (sharePrompt != null) sharePrompt.dismiss();
+        }
         String cid = intent.getStringExtra(InferenceService.EXTRA_CHAT_ID);
         if (cid != null && !cid.isEmpty()) pendingOpenChat = cid;
     }
@@ -396,9 +458,17 @@ public final class MainActivity extends Activity {
         android.app.KeyguardManager km = getSystemService(android.app.KeyguardManager.class);
         return km != null && km.isDeviceSecure();
     }
+    @Override protected void onStart() {
+        super.onStart();
+        stopped = false;
+    }
     @Override protected void onResume() {
         super.onResume();
         foreground = true;
+        if (locked && promptOnResume) {
+            promptOnResume = false;
+            authenticate(null, null);
+        } else deliverIncoming();
         InferenceService.stop(this);
         InferenceService.cancelDone(this);
         if (web != null && !isDestroyed()) {
@@ -412,16 +482,15 @@ public final class MainActivity extends Activity {
     }
     @Override protected void onStop() {
         foreground = false;
+        stopped = true;
+        if (lockOn()) lock();
+        if (sharePrompt != null) sharePrompt.dismiss();
         super.onStop();
-        hiddenAt = android.os.SystemClock.elapsedRealtime();
     }
-    @Override protected void onStart() {
-        super.onStart();
-        long gone = hiddenAt == 0 ? 0 : android.os.SystemClock.elapsedRealtime() - hiddenAt;
-        // Coming back from our own camera/file/share screen does not lock, unless it took long.
-        boolean ours = away && gone < 10 * 60_000;
-        away = false;
-        if (lockOn() && !locked && hiddenAt != 0 && gone >= 60_000 && !ours) lock();
+    private void protectWindow(boolean on) {
+        int flag = android.view.WindowManager.LayoutParams.FLAG_SECURE;
+        if (on) getWindow().addFlags(flag); else getWindow().clearFlags(flag);
+        if (android.os.Build.VERSION.SDK_INT >= 33) setRecentsScreenshotEnabled(!on);
     }
     private View coverView() {
         android.widget.LinearLayout box = new android.widget.LinearLayout(this);
@@ -447,25 +516,37 @@ public final class MainActivity extends Activity {
         return box;
     }
     private void lock() {
-        // Without a phone screen lock there is nothing to check against; never lock the user out.
-        if (!secure()) return;
+        promptOnResume = !authenticating;
+        web.setVisibility(View.INVISIBLE);
         locked = true;
         paintCover();
         cover.setVisibility(View.VISIBLE);
         web.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
-        cover.post(() -> authenticate(null, null));
     }
     private void paintCover() {
         cover.setBackgroundColor(dark ? DARK_BG : Color.WHITE);
         ((android.widget.TextView)cover.findViewWithTag("text")).setTextColor(dark ? 0xffe6e9ef : 0xff1c2537);
     }
     private void unlock() {
-        locked = false;
+        locked = promptOnResume = false;
+        web.setVisibility(View.VISIBLE);
+        startPage();
+        web.evaluateJavascript("window.dispatchEvent(new Event('dgpt-unlocked'))", null);
+        deliverIncoming();
         cover.setVisibility(View.GONE);
         web.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_AUTO);
     }
     // Fingerprint/face or the phone's PIN, pattern or password.
     private void authenticate(Runnable ok, Runnable no) {
+        if (authenticating || isDestroyed()) return;
+        if (!secure()) {
+            if (no != null) no.run();
+            if (locked) android.widget.Toast.makeText(this, "ko".equals(lang()) ?
+                "휴대폰 화면 잠금을 설정한 뒤 다시 시도해 주세요." : "Set up your phone screen lock first.",
+                android.widget.Toast.LENGTH_LONG).show();
+            return;
+        }
+        authenticating = true;
         afterAuth = ok;
         authFailed = no;
         if (android.os.Build.VERSION.SDK_INT >= 29) {
@@ -478,7 +559,7 @@ public final class MainActivity extends Activity {
             try {
                 b.build().authenticate(new android.os.CancellationSignal(), getMainExecutor(),
                     new android.hardware.biometrics.BiometricPrompt.AuthenticationCallback() {
-                        @Override public void onAuthenticationSucceeded(android.hardware.biometrics.BiometricPrompt.AuthenticationResult r) { authOk(); }
+                        @Override public void onAuthenticationSucceeded(android.hardware.biometrics.BiometricPrompt.AuthenticationResult r) { authOk(false); }
                         @Override public void onAuthenticationError(int code, CharSequence msg) { authNo(); }
                     });
             } catch (Exception e) { authNo(); }
@@ -486,16 +567,26 @@ public final class MainActivity extends Activity {
             android.app.KeyguardManager km = getSystemService(android.app.KeyguardManager.class);
             Intent i = km == null ? null : km.createConfirmDeviceCredentialIntent(tr("unlockTitle"), tr("unlockHintOld"));
             if (i == null) { authNo(); return; }
-            away = true;
-            startActivityForResult(i, 3);
+            try { startActivityForResult(i, 3); } catch (Exception e) { authNo(); }
         }
     }
-    private void authOk() {
+    private void authOk(boolean fromActivityResult) {
+        if (!authenticating || isDestroyed()) return;
+        // On API 26-28, onActivityResult(3) can arrive before onStart() while stopped is still true.
+        if (!fromActivityResult && stopped) {
+            authNo();
+            promptOnResume = locked;
+            return;
+        }
+        authenticating = false;
         Runnable ok = afterAuth;
         afterAuth = authFailed = null;
-        if (ok != null) ok.run(); else unlock();
+        if (ok != null) ok.run();
+        if (locked) unlock();
     }
     private void authNo() {
+        authenticating = false;
+        promptOnResume = false;
         Runnable no = authFailed;
         afterAuth = authFailed = null;
         if (no != null) no.run();
@@ -506,18 +597,35 @@ public final class MainActivity extends Activity {
     }
     @Override public void onBackPressed() {
         if (locked) { moveTaskToBack(true); return; }
-        web.evaluateJavascript("if(window.dgptBack)dgptBack();else DGPTNative.background()", null);
+        web.evaluateJavascript("if(window.dgptBack){dgptBack();true}else false", handled -> {
+            if (!"true".equals(handled)) moveTaskToBack(true);
+        });
     }
     @Override protected void onDestroy() {
         cancelPlace();
         InferenceService.stop(this);
-        for (String id : calls.keySet()) new Bridge().cancel(id);
+        trustedPage = false;
+        web.removeJavascriptInterface("DGPTBridge");
+        for (HttpsURLConnection conn : calls.values()) new Thread(conn::disconnect).start();
+        calls.clear();
+        CaptureProvider.clearDoc(this);
+        clearCaptures();
         if (tts != null) tts.shutdown();
         web.destroy();
         super.onDestroy();
     }
 
     public final class Bridge {
+        private boolean bound(String token) { return trustedPage && ticket.equals(token); }
+        private boolean allowed(String token) { return bound(token) && !locked; }
+        private boolean allowRequest(String token, String id, boolean backgroundOk) {
+            if (!bound(token)) return false;
+            if (!locked || (backgroundOk && inferring)) return true;
+            // A dependent request can race onStop. Settle it instead of leaving JS waiting for a timeout.
+            deliver(id, 0, "");
+            return false;
+        }
+
         private static final String ALIAS = "dgpt-gateway";
         private SecretKey secret() throws Exception {
             KeyStore store = KeyStore.getInstance("AndroidKeyStore");
@@ -528,7 +636,8 @@ public final class MainActivity extends Activity {
                 .setBlockModes(KeyProperties.BLOCK_MODE_GCM).setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE).build());
             return gen.generateKey();
         }
-        @JavascriptInterface public String getConfig() {
+        @JavascriptInterface public String getConfig(String token) {
+            if (!allowed(token)) return "";
             SharedPreferences p = getSharedPreferences("gateway",MODE_PRIVATE);
             if (!p.contains("data")) return "";
             try {
@@ -544,12 +653,14 @@ public final class MainActivity extends Activity {
             } catch (Exception e) { return ""; }
         }
         // Takes the key the user typed; from then on the page only uses NATIVE_KEY.
-        @JavascriptInterface public boolean setKey(String key) {
+        @JavascriptInterface public boolean setKey(String token, String key) {
+            if (!allowed(token)) return false;
             if (!key.isEmpty() && !key.matches("[\\x21-\\x7e]+")) return false;
             apiKey = key;
             return true;
         }
-        @JavascriptInterface public boolean setConfig(String config) {
+        @JavascriptInterface public boolean setConfig(String token, String config) {
+            if (!allowed(token)) return false;
             SharedPreferences.Editor edit = getSharedPreferences("gateway",MODE_PRIVATE).edit().clear();
             if (config.isEmpty()) return edit.commit();
             try {
@@ -575,35 +686,59 @@ public final class MainActivity extends Activity {
                 .setKeySize(256).build());
             return gen.generateKey();
         }
-        @JavascriptInterface public String wrapKey(String raw) {
+        @JavascriptInterface public String wrapKey(String token, String raw) {
+            if (!bound(token)) return "";
+            if (locked) return null;
             try {
+                if (raw == null || raw.length() != 44) return "!";
                 Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
                 cipher.init(Cipher.ENCRYPT_MODE,vaultKey());
-                byte[] body = cipher.doFinal(Base64.decode(raw,2));
+                byte[] key = Base64.decode(raw,2);
+                if (key.length != 32) return "!";
+                byte[] body = cipher.doFinal(key);
                 return Base64.encodeToString(cipher.getIV(),2) + "." + Base64.encodeToString(body,2);
-            } catch (Exception e) { return ""; }
+            } catch (Exception e) { return "!"; }
         }
-        @JavascriptInterface public String unwrapKey(String wrapped) {
+        @JavascriptInterface public String unwrapKey(String token, String wrapped) {
+            if (!bound(token)) return "";
+            if (locked) return null;
             try {
+                if (wrapped == null || wrapped.length() != 81 || wrapped.charAt(16) != '.') return "!";
                 String[] parts = wrapped.split("\\.");
                 Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
-                cipher.init(Cipher.DECRYPT_MODE,vaultKey(),new GCMParameterSpec(128, Base64.decode(parts[0],2)));
-                return Base64.encodeToString(cipher.doFinal(Base64.decode(parts[1],2)),2);
-            } catch (Exception e) { return ""; }
+                byte[] iv = Base64.decode(parts[0],2), body = Base64.decode(parts[1],2);
+                if (parts.length != 2 || iv.length != 12 || body.length != 48) return "!";
+                cipher.init(Cipher.DECRYPT_MODE,vaultKey(),new GCMParameterSpec(128, iv));
+                return Base64.encodeToString(cipher.doFinal(body),2);
+            } catch (Exception e) { return "!"; }
         }
-        @JavascriptInterface public void background() { runOnUiThread(()->moveTaskToBack(true)); }
-        @JavascriptInterface public void cancel(String id) {
+        @JavascriptInterface public void background(String token) {
+            if (!allowed(token)) return;
+            runOnUiThread(()->moveTaskToBack(true));
+        }
+        @JavascriptInterface public void cancel(String token, String id) {
+            if (!bound(token)) return;
             HttpsURLConnection conn = calls.remove(id);
             if (conn != null) new Thread(conn::disconnect).start();
         }
         // Read-only public boards. Never route these requests through the authenticated AI client.
-        @JavascriptInterface public void noticePage(String id, String path) {
+        @JavascriptInterface public void noticePage(String token, String id, String path) {
+            if (!allowRequest(token, id, true)) return;
             new Thread(() -> {
                 try { deliver(id, 200, CampusHttp.read(path, id, calls)); }
                 catch (Exception e) { deliver(id, 0, ""); }
             }).start();
         }
-        @JavascriptInterface public void testMcp(String id, String address) {
+        // Read-only public HTTPS links pasted by the user (e.g., GitHub repos/files, docs).
+        @JavascriptInterface public void fetchUrl(String token, String id, String url) {
+            if (!allowRequest(token, id, true)) return;
+            new Thread(() -> {
+                try { deliver(id, 200, WebFetch.read(url)); }
+                catch (Exception e) { deliver(id, 0, ""); }
+            }).start();
+        }
+        @JavascriptInterface public void testMcp(String token, String id, String address) {
+            if (!allowRequest(token, id, false)) return;
             new Thread(() -> {
                 try {
                     deliver(id, 200, McpTest.tools(address));
@@ -612,7 +747,8 @@ public final class MainActivity extends Activity {
             }).start();
         }
         // Public GitHub Releases check only; sends no API key, cookies or user data.
-        @JavascriptInterface public void checkUpdate(String id) {
+        @JavascriptInterface public void checkUpdate(String token, String id) {
+            if (!allowRequest(token, id, false)) return;
             new Thread(() -> {
                 HttpsURLConnection conn = null;
                 try {
@@ -646,11 +782,13 @@ public final class MainActivity extends Activity {
                 finally { if (conn != null) conn.disconnect(); }
             }).start();
         }
-        @JavascriptInterface public void post(String id, String url, String header, String value, String body) {
+        @JavascriptInterface public void post(String token, String id, String url, String header, String value, String body) {
+            if (!allowRequest(token, id, true)) return;
             fetch(id, url, header, value, body, false);
         }
         // Like post, but a text/event-stream answer is passed on line by line as it arrives.
-        @JavascriptInterface public void stream(String id, String url, String header, String value, String body) {
+        @JavascriptInterface public void stream(String token, String id, String url, String header, String value, String body) {
+            if (!allowRequest(token, id, true)) return;
             fetch(id, url, header, value, body, true);
         }
         private void fetch(String id, String url, String header, String value, String body, boolean live) {
@@ -730,18 +868,21 @@ public final class MainActivity extends Activity {
         }
         private void chunk(String id, String lines) {
             String js = "window.dgptChunk && dgptChunk(" + JSONObject.quote(id) + "," + JSONObject.quote(lines) + ")";
-            runOnUiThread(()->{if(!isDestroyed())web.evaluateJavascript(js,null);});
+            runOnUiThread(()->{if(trustedPage && !isDestroyed())web.evaluateJavascript(js,null);});
         }
         // Voice input through the system speech screen; needs no microphone permission.
-        @JavascriptInterface public void listen() {
+        @JavascriptInterface public void listen(String token) {
+            if (!allowed(token)) return;
             runOnUiThread(() -> {
                 Intent i = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
                     .putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
                     .putExtra(RecognizerIntent.EXTRA_LANGUAGE, langLocale().toLanguageTag())
                     .putExtra(RecognizerIntent.EXTRA_PROMPT, tr("speak"));
-                away = true;
-                try { startActivityForResult(i, 2); }
-                catch (Exception e) { web.evaluateJavascript("window.dgptVoice && dgptVoice(null)", null); }
+                try {
+                    startActivityForResult(i, 2);
+                } catch (Exception e) {
+                    web.evaluateJavascript("window.dgptVoice && dgptVoice(null)", null);
+                }
             });
         }
         // Starts the phone's speech engine once; jobs wait until it is ready.
@@ -795,7 +936,8 @@ public final class MainActivity extends Activity {
         }
         private String voiceName() { return getSharedPreferences("voice", MODE_PRIVATE).getString("name", ""); }
         private float rate() { return getSharedPreferences("voice", MODE_PRIVATE).getFloat("rate", 1f); }
-        @JavascriptInterface public void speak(String text) {
+        @JavascriptInterface public void speak(String token, String text) {
+            if (!allowed(token)) return;
             runOnUiThread(() -> withTts(() -> {
                 if (!ttsReady) { spoken(); return; }
                 applyVoice(voiceName(), rate(), false);
@@ -803,7 +945,8 @@ public final class MainActivity extends Activity {
                 say(text);
             }));
         }
-        @JavascriptInterface public void preview(String name, float rate) {
+        @JavascriptInterface public void preview(String token, String name, float rate) {
+            if (!allowed(token)) return;
             runOnUiThread(() -> withTts(() -> {
                 if (!ttsReady) { spoken(); return; }
                 applyVoice(name, rate, false);
@@ -811,11 +954,13 @@ public final class MainActivity extends Activity {
                 say(lastText);
             }));
         }
-        @JavascriptInterface public void setVoice(String name, float rate) {
+        @JavascriptInterface public void setVoice(String token, String name, float rate) {
+            if (!allowed(token)) return;
             getSharedPreferences("voice", MODE_PRIVATE).edit().putString("name", name).putFloat("rate", rate).apply();
         }
         // Sends {voices:[{name,quality,network}], name, rate} to dgptVoices.
-        @JavascriptInterface public void loadVoices() {
+        @JavascriptInterface public void loadVoices(String token) {
+            if (!allowed(token)) return;
             runOnUiThread(() -> withTts(() -> {
                 JSONObject out = new JSONObject();
                 try {
@@ -828,9 +973,9 @@ public final class MainActivity extends Activity {
                 web.evaluateJavascript("window.dgptVoices && dgptVoices(" + JSONObject.quote(out.toString()) + ")", null);
             }));
         }
-        @JavascriptInterface public void openVoiceSettings() {
+        @JavascriptInterface public void openVoiceSettings(String token) {
+            if (!allowed(token)) return;
             runOnUiThread(() -> {
-                away = true;
                 try { startActivity(new Intent("com.android.settings.TTS_SETTINGS")); }
                 catch (Exception e) {
                     try { startActivity(new Intent(android.provider.Settings.ACTION_SETTINGS)); } catch (Exception ignored) {}
@@ -855,25 +1000,30 @@ public final class MainActivity extends Activity {
         private void spoken() {
             runOnUiThread(() -> { if (!isDestroyed()) web.evaluateJavascript("window.dgptSpoken && dgptSpoken()", null); });
         }
-        @JavascriptInterface public void silence() {
+        @JavascriptInterface public void silence(String token) {
+            if (!bound(token)) return;
             runOnUiThread(() -> { lastText = null; ttsWaiting.clear(); if (tts != null) tts.stop(); });
         }
-        @JavascriptInterface public void share(String text) {
+        @JavascriptInterface public void share(String token, String text) {
+            if (!allowed(token)) return;
             runOnUiThread(() -> {
                 Intent send = new Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, text);
-                away = true;
                 try { startActivity(Intent.createChooser(send, tr("export"))); } catch (Exception ignored) {}
             });
         }
         // Returns what another app shared, once: {text, files:[{name,type,data(base64)}]}.
-        @JavascriptInterface public String takeShared() {
+        @JavascriptInterface public String takeShared(String token) {
+            if (!allowed(token)) return "";
             Intent intent = shared;
             shared = null;
             if (intent == null) return "";
             try {
                 JSONObject out = new JSONObject();
                 CharSequence text = intent.getCharSequenceExtra(Intent.EXTRA_TEXT);
-                if (text != null) out.put("text", text.toString());
+                if (text != null) {
+                    if (text.length() > 512 * 1024) return "{\"error\":\"size\"}";
+                    out.put("text", text.toString());
+                }
                 java.util.ArrayList<Uri> uris = new java.util.ArrayList<>();
                 if (Intent.ACTION_SEND_MULTIPLE.equals(intent.getAction())) {
                     java.util.ArrayList<Uri> list = intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM);
@@ -882,10 +1032,12 @@ public final class MainActivity extends Activity {
                     Uri one = intent.getParcelableExtra(Intent.EXTRA_STREAM);
                     if (one != null) uris.add(one);
                 }
+                if (uris.size() > 10) return "{\"error\":\"count\"}";
                 JSONArray files = new JSONArray();
                 long totalBytes = 0;
                 for (Uri uri : uris) {
-                    if (files.length() >= 10 || uri == null || !"content".equals(uri.getScheme())) continue;
+                    if (uri == null || !"content".equals(uri.getScheme()) ||
+                        CaptureProvider.AUTHORITY.equals(uri.getHost())) continue;
                     String name = "shared";
                     try (Cursor c = getContentResolver().query(uri, new String[]{OpenableColumns.DISPLAY_NAME}, null, null, null)) {
                         if (c != null && c.moveToFirst() && c.getString(0) != null) name = c.getString(0);
@@ -895,12 +1047,12 @@ public final class MainActivity extends Activity {
                         byte[] buf = new byte[65536];
                         int n;
                         while (in != null && (n = in.read(buf)) != -1) {
-                            if (bytes.size() + n > 30*1024*1024 || totalBytes + bytes.size() + n > 32*1024*1024)
-                                throw new IOException();
+                            totalBytes += n;
+                            if (bytes.size() + n > 30*1024*1024 || totalBytes > 32*1024*1024)
+                                return "{\"error\":\"size\"}";
                             bytes.write(buf, 0, n);
                         }
                     } catch (Throwable e) { continue; }
-                    totalBytes += bytes.size();
                     String type = getContentResolver().getType(uri);
                     files.put(new JSONObject().put("name", name).put("type", type == null ? "" : type)
                         .put("data", Base64.encodeToString(bytes.toByteArray(), 2)));
@@ -909,8 +1061,12 @@ public final class MainActivity extends Activity {
                 return out.toString();
             } catch (Throwable e) { return ""; }
         }
-        @JavascriptInterface public boolean isNight() { return night(); }
-        @JavascriptInterface public void setLanguage(String code) {
+        @JavascriptInterface public boolean isNight(String token) {
+            if (!bound(token)) return false;
+            return night();
+        }
+        @JavascriptInterface public void setLanguage(String token, String code) {
+            if (!allowed(token)) return;
             if (!TEXT.containsKey(code)) return;
             getSharedPreferences("lang", MODE_PRIVATE).edit().putString("lang", code).apply();
             if (canNotify()) InferenceService.ensureChannels(MainActivity.this);
@@ -921,7 +1077,8 @@ public final class MainActivity extends Activity {
             });
         }
         // Opens Android's print screen for an HTML report; "Save as PDF" makes the file.
-        @JavascriptInterface public void printHtml(String title, String html) {
+        @JavascriptInterface public void printHtml(String token, String title, String html) {
+            if (!allowed(token)) return;
             runOnUiThread(() -> {
                 WebView view = new WebView(MainActivity.this);
                 WebSettings s = view.getSettings();
@@ -936,7 +1093,6 @@ public final class MainActivity extends Activity {
                         sent = true;
                         android.print.PrintManager pm = getSystemService(android.print.PrintManager.class);
                         if (pm == null) return;
-                        away = true;
                         pm.print(title, v.createPrintDocumentAdapter(title), new android.print.PrintAttributes.Builder()
                             .setMediaSize(android.print.PrintAttributes.MediaSize.ISO_A4).build());
                     }
@@ -946,7 +1102,8 @@ public final class MainActivity extends Activity {
             });
         }
         // Lets the user pick where to save a file (CSV, Markdown) and writes it there.
-        @JavascriptInterface public void saveFile(String name, String mime, String data) {
+        @JavascriptInterface public void saveFile(String token, String name, String mime, String data) {
+            if (!allowed(token)) return;
             byte[] bytes;
             try { bytes = Base64.decode(data, 2); }
             catch (Exception e) { web.post(() -> web.evaluateJavascript("window.dgptSaved && dgptSaved('fail')", null)); return; }
@@ -954,15 +1111,20 @@ public final class MainActivity extends Activity {
                 pendingSave = bytes;
                 Intent i = new Intent(Intent.ACTION_CREATE_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
                     .setType(mime).putExtra(Intent.EXTRA_TITLE, name);
-                away = true;
-                try { startActivityForResult(i, 4); }
-                catch (Exception e) { pendingSave = null; web.evaluateJavascript("window.dgptSaved && dgptSaved('fail')", null); }
+                try {
+                    startActivityForResult(i, 4);
+                } catch (Exception e) {
+                    pendingSave = null;
+                    web.evaluateJavascript("window.dgptSaved && dgptSaved('fail')", null);
+                }
             });
         }
         // Opens a file DGPT made (Word, PowerPoint, Excel, text) in the app the phone uses
         // for it. False when no app can open it; the page then offers to save it instead.
-        @JavascriptInterface public boolean openFile(String name, String mime, String data) {
+        @JavascriptInterface public boolean openFile(String token, String name, String mime, String data) {
+            if (!allowed(token)) return false;
             try {
+                if (data == null || data.length() > 16*1024*1024) return false;
                 String clean = name.replaceAll("[\\\\/:*?\"<>|\\p{Cntrl}]+", " ").trim();
                 if (clean.length() > 120) {
                     int dot = clean.lastIndexOf('.');
@@ -972,30 +1134,31 @@ public final class MainActivity extends Activity {
                 Uri uri = CaptureProvider.saveDoc(MainActivity.this, clean, Base64.decode(data, 2));
                 Intent i = new Intent(Intent.ACTION_VIEW).setDataAndType(uri, mime)
                     .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
-                away = true;
                 startActivity(i);
                 return true;
             } catch (Exception e) {
-                away = false;
                 return false;
             }
         }
         // Phone actions from an answer; each runs only when the user taps its card.
-        @JavascriptInterface public boolean setAlarm(int hour, int minute, String label) {
+        @JavascriptInterface public boolean setAlarm(String token, int hour, int minute, String label) {
+            if (!allowed(token)) return false;
             if (hour < 0 || hour > 23 || minute < 0 || minute > 59) return false;
             return launch(new Intent(android.provider.AlarmClock.ACTION_SET_ALARM)
                 .putExtra(android.provider.AlarmClock.EXTRA_HOUR, hour)
                 .putExtra(android.provider.AlarmClock.EXTRA_MINUTES, minute)
                 .putExtra(android.provider.AlarmClock.EXTRA_MESSAGE, label));
         }
-        @JavascriptInterface public boolean setTimer(int seconds, String label) {
+        @JavascriptInterface public boolean setTimer(String token, int seconds, String label) {
+            if (!allowed(token)) return false;
             if (seconds <= 0 || seconds > 86400) return false;
             return launch(new Intent(android.provider.AlarmClock.ACTION_SET_TIMER)
                 .putExtra(android.provider.AlarmClock.EXTRA_LENGTH, seconds)
                 .putExtra(android.provider.AlarmClock.EXTRA_MESSAGE, label)
                 .putExtra(android.provider.AlarmClock.EXTRA_SKIP_UI, false));
         }
-        @JavascriptInterface public boolean addEvent(String title, double begin, double end, boolean allDay, String place) {
+        @JavascriptInterface public boolean addEvent(String token, String title, double begin, double end, boolean allDay, String place) {
+            if (!allowed(token)) return false;
             return launch(new Intent(Intent.ACTION_INSERT)
                 .setData(android.provider.CalendarContract.Events.CONTENT_URI)
                 .putExtra(android.provider.CalendarContract.Events.TITLE, title)
@@ -1004,16 +1167,19 @@ public final class MainActivity extends Activity {
                 .putExtra(android.provider.CalendarContract.EXTRA_EVENT_ALL_DAY, allDay)
                 .putExtra(android.provider.CalendarContract.Events.EVENT_LOCATION, place));
         }
-        @JavascriptInterface public boolean openMap(String query) {
+        @JavascriptInterface public boolean openMap(String token, String query) {
+            if (!allowed(token)) return false;
             return launch(new Intent(Intent.ACTION_VIEW, Uri.parse("geo:0,0?q=" + Uri.encode(query))))
                 || launch(new Intent(Intent.ACTION_VIEW,
                     Uri.parse("https://www.google.com/maps/search/?api=1&query=" + Uri.encode(query))));
         }
         // Asks for approximate location once, then answers through dgptLocated.
-        @JavascriptInterface public void cancelLocate() {
+        @JavascriptInterface public void cancelLocate(String token) {
+            if (!bound(token)) return;
             runOnUiThread(MainActivity.this::cancelPlace);
         }
-        @JavascriptInterface public void locate() {
+        @JavascriptInterface public void locate(String binding) {
+            if (!allowed(binding)) return;
             runOnUiThread(() -> {
                 cancelPlace();
                 final int token = locationGeneration;
@@ -1023,30 +1189,50 @@ public final class MainActivity extends Activity {
                 else requestPermissions(new String[]{android.Manifest.permission.ACCESS_COARSE_LOCATION}, 7);
             });
         }
-        @JavascriptInterface public void clearCaptures() { MainActivity.this.clearCaptures(); }
-        @JavascriptInterface public boolean lockAvailable() { return secure(); }
-        @JavascriptInterface public boolean isLockOn() { return lockOn(); }
+        @JavascriptInterface public void clearCaptures(String token) {
+            if (!bound(token)) return;
+            MainActivity.this.clearCaptures();
+        }
+        @JavascriptInterface public boolean lockAvailable(String token) {
+            if (!bound(token)) return false;
+            return secure();
+        }
+        @JavascriptInterface public boolean isLockOn(String token) {
+            if (!bound(token)) return false;
+            return lockOn();
+        }
         // Turning the lock on or off needs the same check as unlocking.
-        @JavascriptInterface public void setLock(boolean on) {
+        @JavascriptInterface public void setLock(String token, boolean on) {
+            if (!allowed(token)) return;
             runOnUiThread(() -> authenticate(() -> {
-                getSharedPreferences("lock", MODE_PRIVATE).edit().putBoolean("on", on).commit();
+                if (!getSharedPreferences("lock", MODE_PRIVATE).edit().putBoolean("on", on).commit()) {
+                    web.evaluateJavascript("window.dgptLock && dgptLock(false," + on + ")", null);
+                    return;
+                }
+                protectWindow(on);
                 web.evaluateJavascript("window.dgptLock && dgptLock(true," + on + ")", null);
             }, () -> web.evaluateJavascript("window.dgptLock && dgptLock(false," + on + ")", null)));
         }
-        @JavascriptInterface public void setTheme(boolean on, boolean system) {
+        @JavascriptInterface public void setTheme(String token, boolean on, boolean system) {
+            if (!allowed(token)) return;
             getSharedPreferences("theme", MODE_PRIVATE).edit().putBoolean("dark", on).putBoolean("system", system).apply();
             runOnUiThread(() -> { dark = on; bars(); paintCover(); });
         }
         // Subtle tactile feedback that respects the system haptic setting without extra permissions.
-        @JavascriptInterface public void haptic(String kind) {
+        @JavascriptInterface public void haptic(String token, String kind) {
+            if (!allowed(token)) return;
             int effect = "long".equals(kind) ? android.view.HapticFeedbackConstants.LONG_PRESS
                 : "ok".equals(kind) ? android.view.HapticFeedbackConstants.CONTEXT_CLICK
                 : android.view.HapticFeedbackConstants.CLOCK_TICK;
             runOnUiThread(() -> { if (web != null && !isDestroyed()) web.performHapticFeedback(effect); });
         }
         // Background inference continuation + completion alert bridge.
-        @JavascriptInterface public boolean isNotifyOn() { return notifyPref() && canNotify(); }
-        @JavascriptInterface public void setNotify(boolean on) {
+        @JavascriptInterface public boolean isNotifyOn(String token) {
+            if (!bound(token)) return false;
+            return notifyPref() && canNotify();
+        }
+        @JavascriptInterface public void setNotify(String token, boolean on) {
+            if (!allowed(token)) return;
             runOnUiThread(() -> {
                 if (!on) {
                     getSharedPreferences("notify", MODE_PRIVATE).edit().putBoolean("on", false).apply();
@@ -1067,15 +1253,15 @@ public final class MainActivity extends Activity {
                 }
                 // Permission permanently denied or blocked in OS settings: open notification settings directly.
                 getSharedPreferences("notify", MODE_PRIVATE).edit().putBoolean("on", true).apply();
-                away = true;
                 try {
                     startActivity(new Intent(android.provider.Settings.ACTION_APP_NOTIFICATION_SETTINGS)
                         .putExtra(android.provider.Settings.EXTRA_APP_PACKAGE, getPackageName()));
-                } catch (Exception ignored) { away = false; }
+                } catch (Exception ignored) {}
                 web.evaluateJavascript("window.dgptNotify && dgptNotify(false,false,false)", null);
             });
         }
-        @JavascriptInterface public void maybeAskNotify() {
+        @JavascriptInterface public void maybeAskNotify(String token) {
+            if (!allowed(token)) return;
             if (android.os.Build.VERSION.SDK_INT < 33) return;
             runOnUiThread(() -> {
                 SharedPreferences p = getSharedPreferences("notify", MODE_PRIVATE);
@@ -1084,13 +1270,17 @@ public final class MainActivity extends Activity {
                 requestPermissions(new String[]{android.Manifest.permission.POST_NOTIFICATIONS}, 9);
             });
         }
-        @JavascriptInterface public void setInferring(boolean active, String title) {
+        @JavascriptInterface public void setInferring(String token, boolean active, String title) {
+            // Starting a new background request must happen while unlocked; ending one is
+            // allowed while locked so an in-flight request can settle and notify.
+            if (active ? !allowed(token) : !bound(token)) return;
             inferring = active;
             inferringTitle = title == null ? "" : title;
             if (!active) InferenceService.stop(MainActivity.this);
             else if (!foreground) InferenceService.start(MainActivity.this, lockOn() ? "" : inferringTitle);
         }
-        @JavascriptInterface public void notifyAnswer(String chatId, String title, String preview, boolean failed) {
+        @JavascriptInterface public void notifyAnswer(String token, String chatId, String title, String preview, boolean failed) {
+            if (!bound(token)) return;
             inferring = false;
             inferringTitle = "";
             InferenceService.stop(MainActivity.this);
@@ -1098,14 +1288,15 @@ public final class MainActivity extends Activity {
                 InferenceService.notifyDone(MainActivity.this, chatId, title, preview, lockOn(), failed);
             }
         }
-        @JavascriptInterface public String takeOpenChat() {
+        @JavascriptInterface public String takeOpenChat(String token) {
+            if (!allowed(token)) return "";
             String cid = pendingOpenChat;
             pendingOpenChat = null;
             return cid == null ? "" : cid;
         }
         private void deliver(String id,int status,String response) {
             String js = "window.dgptResult && dgptResult(" + JSONObject.quote(id) + "," + status + "," + JSONObject.quote(response) + ")";
-            runOnUiThread(()->{if(!isDestroyed())web.evaluateJavascript(js,null);});
+            runOnUiThread(()->{if(trustedPage && !isDestroyed())web.evaluateJavascript(js,null);});
         }
     }
 }

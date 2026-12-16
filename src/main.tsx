@@ -3,7 +3,9 @@ import { createRoot } from 'react-dom/client'
 import { createPortal } from 'react-dom'
 import {
   Component,
+  Suspense,
   isValidElement,
+  lazy,
   memo,
   useCallback,
   useEffect,
@@ -73,28 +75,25 @@ import {
 } from './gateway'
 import { findService, serviceName } from './campus'
 import { loadConnection, read, saveConnection, write, type Chat } from './storage'
-import {
-  ApiForm,
-  Models,
-  ChatList,
-  Install,
-  Modal,
-  Memories,
-  McpSettings,
-  type Place,
-  Page,
-  VoiceSettings,
-  UsageView,
-  Personal,
-  PromptList,
-  Settings as SettingsView,
-  LanguageSettings,
-  UpdateView,
-  PopMenu,
-  overlay,
-  type TextSize,
-  type Theme,
-} from './dialogs'
+import { overlay, type Place, type TextSize, type Theme } from './overlay'
+const loadDialogs = () => import('./dialogs')
+const ApiForm = lazy(() => loadDialogs().then((m) => ({ default: m.ApiForm })))
+const Models = lazy(() => loadDialogs().then((m) => ({ default: m.Models })))
+const ChatList = lazy(() => loadDialogs().then((m) => ({ default: m.ChatList })))
+const Install = lazy(() => loadDialogs().then((m) => ({ default: m.Install })))
+const Modal = lazy(() => loadDialogs().then((m) => ({ default: m.Modal })))
+const Memories = lazy(() => loadDialogs().then((m) => ({ default: m.Memories })))
+const McpSettings = lazy(() => loadDialogs().then((m) => ({ default: m.McpSettings })))
+const Page = lazy(() => loadDialogs().then((m) => ({ default: m.Page })))
+const VoiceSettings = lazy(() => loadDialogs().then((m) => ({ default: m.VoiceSettings })))
+const UsageView = lazy(() => loadDialogs().then((m) => ({ default: m.UsageView })))
+const Personal = lazy(() => loadDialogs().then((m) => ({ default: m.Personal })))
+const PromptList = lazy(() => loadDialogs().then((m) => ({ default: m.PromptList })))
+const SettingsView = lazy(() => loadDialogs().then((m) => ({ default: m.Settings })))
+const AboutView = lazy(() => loadDialogs().then((m) => ({ default: m.AboutView })))
+const LanguageSettings = lazy(() => loadDialogs().then((m) => ({ default: m.LanguageSettings })))
+const UpdateView = lazy(() => loadDialogs().then((m) => ({ default: m.UpdateView })))
+const PopMenu = lazy(() => loadDialogs().then((m) => ({ default: m.PopMenu })))
 import { appVersion, checkForUpdate, dismissVersion, type UpdateInfo } from './update'
 import { ActionCards } from './ActionCards'
 import { Composer, type Attachment } from './composer'
@@ -114,7 +113,7 @@ import {
   wipe,
 } from './vault'
 import { prompts, sample } from './prompts'
-import { T, applyLanguage, lang, locale, readChoice, saveChoice, type LangChoice } from './i18n'
+import { T, applyLanguage, lang, loadLanguage, locale, readChoice, resolve, saveChoice, type LangChoice } from './i18n'
 
 const titles = () => ({
   models: T.tModels,
@@ -375,12 +374,12 @@ const Reply = memo(function Reply({
     () => splitFiles(text).map((p) => (p.kind === 'file' && !streaming ? { ...p, done: true } : p)),
     [text, streaming],
   )
-  if (!parts.some((p) => p.kind === 'file')) return <Answer text={text} links={links} />
+  if (!parts.some((p) => p.kind === 'file')) return <Answer text={text} links={links} streaming={streaming} />
   return (
     <div className="reply">
       {parts.map((p, j) =>
         p.kind === 'text' ? (
-          <Answer key={j} text={p.text} links={links} />
+          <Answer key={j} text={p.text} links={links} streaming={streaming && j === parts.length - 1} />
         ) : (
           <FileCard key={j} part={p} at={at} use={use && ((body, action) => use(p, body, action))} />
         ),
@@ -493,19 +492,70 @@ const mdComponentsNoLinks = {
   ...mdBaseComponents,
   a: ({ children }: { children?: ReactNode }) => <span>{children}</span>,
 }
-// Links stay clickable, except inline web citations (those are listed as sources).
-// KaTeX + remark-math are loaded lazily only when a message actually contains math.
-const Answer = memo(function Answer({ text, links }: { text: string; links: boolean }) {
-  const wantsMath = hasMath(text)
-  const [math, setMath] = useState<MathPlugins | null>(() => (wantsMath ? peekMath() : null))
-  useEffect(() => {
-    if (!wantsMath || math) return
-    let live = true
-    void loadMath().then((m) => live && setMath(m))
-    return () => {
-      live = false
+// Split streaming markdown into completed top-level blocks + active tail so React.memo
+// skips re-parsing finished paragraphs, tables, code fences, and equations on every chunk.
+const listLine = /^\s*(?:[-*+]|\d+[.)])\s/
+function splitMarkdownBlocks(text: string): string[] {
+  const lines = text.split('\n')
+  const blocks: string[] = []
+  let buf: string[] = []
+  let fence = ''
+  let inMath = false
+  let hasList = false
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]
+    const trimmed = line.trim()
+    if (!inMath) {
+      const fm = /^ {0,3}(`{3,}|~{3,})/.exec(line)
+      if (fm) {
+        if (!fence) fence = fm[1]
+        else if (fm[1][0] === fence[0] && fm[1].length >= fence.length && trimmed.slice(fm[1].length) === '')
+          fence = ''
+      }
     }
-  }, [wantsMath, math])
+    if (!fence && (trimmed === '$$' || trimmed === '\\[' || trimmed === '\\]')) {
+      if (trimmed === '$$') inMath = !inMath
+      else inMath = trimmed === '\\['
+    }
+    if (!fence && !inMath && trimmed === '') {
+      // Look ahead to next non-blank line; keep loose lists & indented continuations together.
+      let next = ''
+      for (let k = i + 1; k < lines.length; k++) {
+        if (lines[k].trim() !== '') {
+          next = lines[k]
+          break
+        }
+      }
+      const continues =
+        !next ||
+        /^(?: {2,}|\t)/.test(next) ||
+        (hasList && listLine.test(next)) ||
+        /^\[[^\]]+\]:\s/.test(next)
+      if (!continues && buf.length) {
+        blocks.push(buf.join('\n'))
+        buf = []
+        hasList = false
+        continue
+      }
+    }
+    if (!fence && !inMath && listLine.test(line)) hasList = true
+    buf.push(line)
+  }
+  if (buf.length) blocks.push(buf.join('\n'))
+  return blocks.length ? blocks : [text]
+}
+
+const MarkdownBlock = memo(function MarkdownBlock({
+  text,
+  links,
+  math,
+}: {
+  text: string
+  links: boolean
+  math: MathPlugins | null
+}) {
+  const wantsMath = Boolean(math) && hasMath(text)
   const remarkPlugins = useMemo(
     () => (wantsMath && math ? [remarkGfm, math.remarkMath] : [remarkGfm]),
     [wantsMath, math],
@@ -519,14 +569,45 @@ const Answer = memo(function Answer({ text, links }: { text: string; links: bool
   )
   const source = useMemo(() => (wantsMath && math ? mathMarkdown(text) : text), [text, wantsMath, math])
   return (
+    <Markdown
+      remarkPlugins={remarkPlugins}
+      rehypePlugins={rehypePlugins}
+      components={links ? mdComponentsWithLinks : mdComponentsNoLinks}
+    >
+      {source}
+    </Markdown>
+  )
+})
+
+// Links stay clickable, except inline web citations (those are listed as sources).
+// KaTeX + remark-math are loaded lazily only when a message actually contains math.
+const Answer = memo(function Answer({
+  text,
+  links,
+  streaming = false,
+}: {
+  text: string
+  links: boolean
+  streaming?: boolean
+}) {
+  const wantsMath = hasMath(text)
+  const [math, setMath] = useState<MathPlugins | null>(() => (wantsMath ? peekMath() : null))
+  useEffect(() => {
+    if (!wantsMath || math) return
+    let live = true
+    void loadMath().then((m) => live && setMath(m))
+    return () => {
+      live = false
+    }
+  }, [wantsMath, math])
+  const blocks = useMemo(() => (streaming ? splitMarkdownBlocks(text) : null), [streaming, text])
+  return (
     <div className="md">
-      <Markdown
-        remarkPlugins={remarkPlugins}
-        rehypePlugins={rehypePlugins}
-        components={links ? mdComponentsWithLinks : mdComponentsNoLinks}
-      >
-        {source}
-      </Markdown>
+      {blocks ? (
+        blocks.map((block, i) => <MarkdownBlock key={i} text={block} links={links} math={math} />)
+      ) : (
+        <MarkdownBlock text={text} links={links} math={math} />
+      )}
     </div>
   )
 })
@@ -636,7 +717,7 @@ function App() {
   const [dialog, setDialog] = useState<Dialog | null>(null)
   // Settings and its sub-page open as full screens, not popups.
   const [screen, setScreen] = useState<
-    'settings' | 'personal' | 'memories' | 'voice' | 'usage' | 'language' | 'mcp' | null
+    'settings' | 'personal' | 'memories' | 'voice' | 'usage' | 'language' | 'mcp' | 'about' | null
   >(null)
   const back = () => {
     setScreen((s) => (s === 'memories' ? 'personal' : s === 'settings' || !s ? null : 'settings'))
@@ -670,9 +751,10 @@ function App() {
   // The whole app reads T at render time, so changing it and re-rendering is enough.
   const [langChoice, setLangChoice] = useState<LangChoice>(readChoice)
   const changeLanguage = (choice: LangChoice) => {
-    saveChoice(choice)
-    setLangChoice(choice)
-    native?.setLanguage?.(lang)
+    void saveChoice(choice).then(() => {
+      setLangChoice(choice)
+      native?.setLanguage?.(lang)
+    })
   }
   const [lockOn, setLockOn] = useState(() => Boolean(native?.isLockOn?.()))
   const changeLock = (on: boolean) => {
@@ -800,20 +882,39 @@ function App() {
           const hit = list.find((c) => c.id === openId)
           if (hit) setChat(hit)
         }
+        setVaultReady(true)
       } catch (err) {
-        // The Keystore key is gone (e.g. after restoring a backup), so the old history
-        // can never be decrypted. Start a new, empty vault.
-        if ((err as Error).message === 'locked') {
-          await wipe()
-          if (live) toast(T.historyReset)
+        // Temporary lock waits in vault.ts. A Keystore failure means old data can never
+        // be decrypted, so reset the vault to make the app usable again.
+        if ((err as Error).message === 'keystore') {
+          try {
+            await wipe()
+            if (live) {
+              remember([])
+              currentChats.current = []
+              setChats([])
+              setVaultReady(true)
+              toast(T.historyReset)
+            }
+          } catch {
+            if (live) toast(T.historyFailed)
+          }
         } else if (live) toast(T.historyFailed)
-      } finally {
-        if (live) setVaultReady(true)
       }
     })()
     return () => {
       live = false
     }
+  }, [])
+  // If the page started while locked, load the saved connection after authentication.
+  useEffect(() => {
+    if (!native?.getConfig) return
+    const refresh = () => {
+      const next = loadConnection()
+      if (next.key) configure((prev) => (prev.key ? prev : next))
+    }
+    window.addEventListener('dgpt-unlocked', refresh)
+    return () => window.removeEventListener('dgpt-unlocked', refresh)
   }, [])
   // Photos stay encrypted on disk until their chat is opened.
   useEffect(() => {
@@ -1060,10 +1161,12 @@ function App() {
     const raw = native?.takeShared?.()
     if (!raw) return
     try {
-      const { text, files: shared } = JSON.parse(raw) as {
+      const { text, files: shared, error } = JSON.parse(raw) as {
+        error?: string
         text?: string
         files?: { name: string; type: string; data: string }[]
       }
+      if (error) return toast(error === 'count' ? T.maxFiles(maxFiles) : T.tooBig)
       if (chat?.demo || busy) switchTo(null)
       close()
       openDrawer(false)
@@ -1100,6 +1203,7 @@ function App() {
     window.dgptOpenChat = (cid) => {
       const hit = currentChats.current.find((c) => c.id === cid)
       if (!hit) return
+      native?.takeOpenChat?.()
       setChat(hit)
       setTemp(false)
       setScreen(null)
@@ -1764,6 +1868,7 @@ function App() {
         )}
       </div>
       {rowMenu && (
+        <Suspense fallback={null}>
         <PopMenu at={rowMenu.at} label={T.tChat} onClose={closeRowMenu}>
           <button
             role="menuitem"
@@ -1812,6 +1917,7 @@ function App() {
             {T.deleteChat}
           </button>
         </PopMenu>
+        </Suspense>
       )}
       <nav className="bottom">
         {!native && !matchMedia('(display-mode: standalone)').matches && (
@@ -2004,6 +2110,8 @@ function App() {
         </div>
         <footer>{T.disclaimer}</footer>
       </main>
+      {screen && (
+      <Suspense fallback={null}>
       {screen === 'settings' && (
         <Page title={T.settings} back={() => setScreen(null)}>
           <SettingsView
@@ -2026,6 +2134,7 @@ function App() {
               change: changePlace,
             }}
             mcp={{ count: personal.mcp?.filter((x) => x.on).length ?? 0, open: () => setScreen('mcp') }}
+            aboutNotice={() => setScreen('about')}
             language={{ choice: langChoice, open: () => setScreen('language') }}
             updateCheck={
               native?.checkUpdate
@@ -2063,10 +2172,17 @@ function App() {
           <Personal value={personal} save={changePersonal} openMemories={() => setScreen('memories')} />
         </Page>
       )}
+      {screen === 'about' && (
+        <Page title={T.appNotice} back={back}>
+          <AboutView />
+        </Page>
+      )}
       {screen === 'memories' && (
         <Page title={T.savedMemories} back={back}>
           <Memories value={personal} save={changePersonal} />
         </Page>
+      )}
+      </Suspense>
       )}
       {lightbox && <ImageLightbox pic={lightbox} onClose={() => setLightbox(null)} />}
       {notice && (
@@ -2080,6 +2196,7 @@ function App() {
         />
       )}
       {dialog && (
+        <Suspense fallback={null}>
         <Modal title={titles()[dialog]} close={close}>
           {dialog === 'models' && (
             <Models
@@ -2162,6 +2279,7 @@ function App() {
             </div>
           )}
         </Modal>
+        </Suspense>
       )}
     </div>
   )
@@ -2190,13 +2308,21 @@ class ErrorBoundary extends Component<{ children: ReactNode }, { failed: boolean
 // Count the tokens of every answer, per model, on this device.
 onUsage(recordUsage)
 // Pick the language before anything is drawn, and tell Android (lock screen, voice).
-applyLanguage(readChoice())
-native?.setLanguage?.(lang)
-createRoot(document.getElementById('root')!).render(
-  <ErrorBoundary>
-    <App />
-  </ErrorBoundary>,
-)
+const mount = () => {
+  native?.setLanguage?.(lang)
+  createRoot(document.getElementById('root')!).render(
+    <ErrorBoundary>
+      <App />
+    </ErrorBoundary>,
+  )
+}
+const initialLang = readChoice()
+if (resolve(initialLang) === 'ko') {
+  applyLanguage(initialLang)
+  mount()
+} else {
+  void loadLanguage(initialLang).finally(mount)
+}
 if (import.meta.env.PROD && !native && 'serviceWorker' in navigator) {
   navigator.serviceWorker.register('/sw.js').catch(() => {})
 }

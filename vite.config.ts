@@ -10,6 +10,12 @@ export default defineConfig({
   css: { postcss: { plugins: [darkTheme()] } },
   plugins: [
     {
+      name: 'dgpt-dev-websocket',
+      apply: 'serve',
+      transformIndexHtml: (html) =>
+        html.replace("connect-src 'self';", "connect-src 'self' ws://localhost:* ws://127.0.0.1:*;"),
+    },
+    {
       name: 'dgpt-katex-woff2',
       enforce: 'pre',
       transform(code, id) {
@@ -23,14 +29,33 @@ export default defineConfig({
       name: 'dgpt-cmaps',
       apply: 'build',
       generateBundle() {
+        // Keep all Korean/Latin CMaps plus modern Unicode CJK maps; drop ~130 legacy JP/CN encodings (~620KB APK savings).
+        const keepModernCjk = new Set([
+          'Adobe-GB1-UCS2.bcmap',
+          'Adobe-CNS1-UCS2.bcmap',
+          'Adobe-Japan1-UCS2.bcmap',
+          'UniGB-UTF16-H.bcmap',
+          'UniCNS-UTF16-H.bcmap',
+          'UniJIS-UTF16-H.bcmap',
+        ])
         const dir = 'node_modules/pdfjs-dist/cmaps'
-        for (const name of readdirSync(dir))
-          if (name.endsWith('.bcmap'))
-            this.emitFile({
-              type: 'asset',
-              fileName: 'cmaps/' + name,
-              source: readFileSync(dir + '/' + name),
-            })
+        for (const name of readdirSync(dir)) {
+          if (!name.endsWith('.bcmap')) continue
+          const keep =
+            name.startsWith('UniKS-') ||
+            name.startsWith('KSC') ||
+            name.startsWith('Adobe-Korea1') ||
+            name.startsWith('Identity-') ||
+            name === 'Roman.bcmap' ||
+            name === 'WP-Symbol.bcmap' ||
+            keepModernCjk.has(name)
+          if (!keep) continue
+          this.emitFile({
+            type: 'asset',
+            fileName: 'cmaps/' + name,
+            source: readFileSync(dir + '/' + name),
+          })
+        }
       },
     },
     {

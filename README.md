@@ -105,7 +105,8 @@ npm run build
 npm run android
 ```
 
-- 빌드 결과물: `android/build/DGPT.apk`
+- 빌드된 APK는 `android/build/DGPT.apk`에 있습니다.
+- `npm run android -- --release`를 실행하면 기존 배포본과 서명 인증서를 비교한 뒤 `release/`에 APK, SHA-256 확인 파일, 같은 APK를 포함한 배포 ZIP을 만듭니다. 외부에 업로드하지 않습니다.
 - 앱 서명 키는 최초 빌드 시 `~/.local/share/dgpt/mobile.p12`에 자동 생성됩니다. **서명 키(`.p12`)와 비밀번호 파일(`.pass`)은 절대 저장소에 커밋하거나 외부에 공유하지 마세요.**
 
 </details>

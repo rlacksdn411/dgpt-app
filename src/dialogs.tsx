@@ -32,6 +32,8 @@ import {
   Plug,
   Star,
   Type,
+  Info,
+  FileText,
 } from 'lucide-react'
 import {
   emptyConnection,
@@ -51,6 +53,8 @@ import { knownServer } from './mcp'
 import { siClaude, siOpenai } from 'simple-icons'
 import { prompts } from './prompts'
 import { T, lang, languages, locale, deviceLang, type LangChoice } from './i18n'
+import { overlay, type Place, type TextSize, type Theme } from './overlay'
+export { overlay, type Place, type TextSize, type Theme }
 import { clearUsage, usageRows } from './usage'
 import { appVersion, repoReleasesUrl, type UpdateInfo } from './update'
 import { read, write, type Chat } from './storage'
@@ -493,8 +497,6 @@ export function PromptList({ choose }: { choose: (s: string) => void }) {
   )
 }
 
-export type Theme = 'system' | 'light' | 'dark'
-export type TextSize = 'small' | 'normal' | 'large'
 // A full-screen page (settings), sliding over the app instead of a popup.
 export function Page({ title, back, children }: { title: string; back: () => void; children: ReactNode }) {
   return (
@@ -511,7 +513,6 @@ export function Page({ title, back, children }: { title: string; back: () => voi
 }
 // A small rounded menu that opens by what was pressed (a held chat, the 화면 value),
 // with everything behind it left as it is. Android's back button closes it first.
-export const overlay: { close: (() => void) | null } = { close: null }
 type Anchor = { top: number; bottom: number; right: number }
 export function PopMenu({
   at,
@@ -584,7 +585,6 @@ export function PopMenu({
     document.body,
   )
 }
-export type Place = 'phone' | 'off'
 // 외부 도구 (MCP): public MCP servers GPT models may use, each switchable.
 function ServerTest({ url }: { url: string }) {
   const [busy, setBusy] = useState(false)
@@ -721,6 +721,7 @@ export function Settings({
   language,
   place,
   mcp,
+  aboutNotice,
   updateCheck,
 }: {
   api: () => void
@@ -738,6 +739,7 @@ export function Settings({
   language: { choice: LangChoice; open: () => void }
   place: { value: Place; label?: string; locating: boolean; change: (p: Place) => void }
   mcp: { count: number; open: () => void }
+  aboutNotice: () => void
   updateCheck?: { checking: boolean; run: () => void }
 }) {
   const ThemeIcon = themeIcons[theme]
@@ -846,13 +848,7 @@ export function Settings({
           </button>
         )}
         {bgNotify && (
-          <Toggle
-            icon={<Bell />}
-            label={T.bgNotify}
-            hint={T.bgNotifyHint}
-            on={bgNotify.on}
-            change={bgNotify.change}
-          />
+          <Toggle icon={<Bell />} label={T.bgNotify} on={bgNotify.on} change={bgNotify.change} />
         )}
         <button aria-haspopup="menu" aria-expanded={!!placeAt} onClick={(e) => setPlaceAt(anchor(e))}>
           <MapPin />
@@ -932,8 +928,73 @@ export function Settings({
             <ArrowUpRight className="chevron" />
           </a>
         )}
+        <button onClick={aboutNotice}>
+          <Info />
+          <span className="grow">{T.appNotice}</span>
+          <ChevronRight className="chevron" />
+        </button>
       </div>
       <p className="note">{T.dataNote}</p>
+    </div>
+  )
+}
+
+export function AboutView() {
+  const [licenses, setLicenses] = useState<string | null>(null)
+  const loadLicenses = () => {
+    if (licenses !== null) return
+    void fetch('/licenses.txt')
+      .then((r) => (r.ok ? r.text() : ''))
+      .then((text) => setLicenses(text.trim()))
+      .catch(() => setLicenses(''))
+  }
+  return (
+    <div className="settings about-view">
+      <div className="about-hero">
+        <img src="/mark.svg" alt="DGPT" width={48} height={48} />
+        <div>
+          <strong>DGPT for Android</strong>
+          <small>v{appVersion}</small>
+        </div>
+      </div>
+
+      <div className="about-notice" role="note">
+        <strong>{T.unofficialTitle}</strong>
+        <p>{T.unofficialBody}</p>
+      </div>
+
+      <h3>{T.developerLabel}</h3>
+      <div className="group">
+        <a
+          className="settings-link"
+          href="https://github.com/rlacksdn411/dgpt-app"
+          target="_blank"
+          rel="noreferrer"
+        >
+          <Globe />
+          <span className="grow">{T.sourceRepo}</span>
+          <ArrowUpRight className="chevron" />
+        </a>
+        <a
+          className="settings-link"
+          href="https://github.com/rlacksdn411/dgpt-app/blob/main/docs/DGPT-API-%EC%97%B0%EA%B2%B0-%EA%B0%80%EC%9D%B4%EB%93%9C.pdf"
+          target="_blank"
+          rel="noreferrer"
+        >
+          <FileText />
+          <span className="grow">{T.apiGuidePdf}</span>
+          <ArrowUpRight className="chevron" />
+        </a>
+      </div>
+
+      <details className="about-licenses" onToggle={(e) => e.currentTarget.open && loadLicenses()}>
+        <summary>{T.openSourceLicenses}</summary>
+        <pre>{licenses ?? '…'}</pre>
+      </details>
+
+      <footer className="about-copyright">
+        <p>{T.copyrightNotice}</p>
+      </footer>
     </div>
   )
 }

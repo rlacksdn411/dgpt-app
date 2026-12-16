@@ -7,6 +7,10 @@ import android.database.Cursor;
 import android.database.MatrixCursor;
 import android.net.Uri;
 import android.os.ParcelFileDescriptor;
+import android.os.Handler;
+import android.os.HandlerThread;
+import android.os.ProxyFileDescriptorCallback;
+import android.os.storage.StorageManager;
 import android.provider.OpenableColumns;
 import java.io.File;
 import java.io.FileNotFoundException;
@@ -34,34 +38,58 @@ public final class CaptureProvider extends ContentProvider {
     }
     private static File file(Context context, Uri uri) {
         java.util.List<String> path = uri.getPathSegments();
-        if (path.size() == 2 && path.get(0).equals("doc")) {
-            String name = path.get(1);
-            if (!safe(name)) throw new SecurityException();
-            return new File(docs(context), name);
-        }
         String name = uri.getLastPathSegment();
         if (path.size() != 1 || name == null || !name.matches("photo-[0-9-]+\\.jpg")) throw new SecurityException();
         return new File(dir(context), name);
     }
 
-    // Made files: only the latest one is kept.
-    static File docs(Context context) {
-        File dir = new File(context.getCacheDir(), "docs");
-        dir.mkdirs();
-        return dir;
+    // A seekable, read-only document for external viewers. Never write it to disk.
+    // ProxyFileDescriptorCallback must run on a non-main HandlerThread to avoid UI stalls/ANR.
+    private static Handler ioHandler;
+    private static synchronized Handler docHandler() {
+        if (ioHandler == null) {
+            HandlerThread t = new HandlerThread("dgpt-doc");
+            t.start();
+            ioHandler = new Handler(t.getLooper());
+        }
+        return ioHandler;
+    }
+    private static Uri current;
+    private static byte[] document;
+    private static long expires;
+    static synchronized void clearDoc(Context context) {
+        if (current == null) return;
+        Uri old = current;
+        current = null;
+        document = null;
+        try { context.revokeUriPermission(old, android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION); }
+        catch (Exception ignored) {}
+    }
+    private static synchronized byte[] readDoc(Uri uri) throws FileNotFoundException {
+        if (!uri.equals(current) || android.os.SystemClock.elapsedRealtime() >= expires)
+            throw new FileNotFoundException();
+        return document;
     }
     static boolean safe(String name) {
         return name != null && !name.isEmpty() && name.length() <= 120 && !name.startsWith(".")
             && !name.contains("/") && !name.contains("\\") && name.matches(".*\\.(docx|pptx|xlsx|md|txt)");
     }
-    static Uri saveDoc(Context context, String name, byte[] bytes) throws java.io.IOException {
-        if (!safe(name)) throw new java.io.IOException();
-        File[] old = docs(context).listFiles();
-        if (old != null) for (File f : old) f.delete();
-        try (java.io.FileOutputStream out = new java.io.FileOutputStream(new File(docs(context), name))) {
-            out.write(bytes);
-        }
-        return new Uri.Builder().scheme("content").authority(AUTHORITY).appendPath("doc").appendPath(name).build();
+    static synchronized Uri saveDoc(Context context, String name, byte[] bytes) throws java.io.IOException {
+        if (!safe(name) || bytes.length > 12*1024*1024) throw new java.io.IOException();
+        clearDoc(context);
+        Context app = context.getApplicationContext();
+        Uri uri = new Uri.Builder().scheme("content").authority(AUTHORITY).appendPath("doc")
+            .appendPath(java.util.UUID.randomUUID().toString()).appendPath(name).build();
+        current = uri;
+        document = bytes;
+        long lifetime = 5 * 60_000L;
+        expires = android.os.SystemClock.elapsedRealtime() + lifetime;
+        docHandler().postDelayed(() -> {
+            synchronized (CaptureProvider.class) {
+                if (uri.equals(current)) clearDoc(app);
+            }
+        }, lifetime);
+        return uri;
     }
     private static String type(String name) {
         String o = "application/vnd.openxmlformats-officedocument.";
@@ -73,10 +101,42 @@ public final class CaptureProvider extends ContentProvider {
         return "image/jpeg";
     }
 
-    @Override public boolean onCreate() { return true; }
+    @Override public boolean onCreate() {
+        // Clean up plaintext left by earlier releases on upgrade.
+        File old = new File(getContext().getCacheDir(), "docs");
+        File[] files = old.listFiles();
+        if (files != null) for (File f : files) f.delete();
+        old.delete();
+        return true;
+    }
     @Override public ParcelFileDescriptor openFile(Uri uri, String mode) throws FileNotFoundException {
+        if (uri.getPathSegments().size() == 3) {
+            if (!"r".equals(mode)) throw new SecurityException();
+            readDoc(uri);
+            try {
+                return getContext().getSystemService(StorageManager.class).openProxyFileDescriptor(
+                    ParcelFileDescriptor.MODE_READ_ONLY, new ProxyFileDescriptorCallback() {
+                        @Override public long onGetSize() throws android.system.ErrnoException {
+                            return data().length;
+                        }
+                        private byte[] data() throws android.system.ErrnoException {
+                            try { return readDoc(uri); }
+                            catch (FileNotFoundException e) {
+                                throw new android.system.ErrnoException("read", android.system.OsConstants.ENOENT);
+                            }
+                        }
+                        @Override public int onRead(long offset, int size, byte[] dest) throws android.system.ErrnoException {
+                            byte[] bytes = data();
+                            if (offset < 0 || offset >= bytes.length) return 0;
+                            int n = Math.min(size, bytes.length - (int)offset);
+                            System.arraycopy(bytes, (int)offset, dest, 0, n);
+                            return n;
+                        }
+                        @Override public void onRelease() {}
+                    }, docHandler());
+            } catch (java.io.IOException e) { throw new FileNotFoundException(); }
+        }
         File f = file(getContext(), uri);
-        if (mode.contains("w") && uri.getPathSegments().size() != 1) throw new SecurityException();
         int flags = mode.contains("w")
             ? ParcelFileDescriptor.MODE_READ_WRITE | ParcelFileDescriptor.MODE_CREATE | ParcelFileDescriptor.MODE_TRUNCATE
             : ParcelFileDescriptor.MODE_READ_ONLY;
@@ -84,9 +144,14 @@ public final class CaptureProvider extends ContentProvider {
     }
     @Override public String getType(Uri uri) { return type(uri.getLastPathSegment() == null ? "" : uri.getLastPathSegment()); }
     @Override public Cursor query(Uri uri, String[] projection, String selection, String[] args, String order) {
-        File f = file(getContext(), uri);
         MatrixCursor c = new MatrixCursor(new String[]{OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE});
-        c.addRow(new Object[]{f.getName(), f.length()});
+        if (uri.getPathSegments().size() == 3) {
+            try { c.addRow(new Object[]{uri.getLastPathSegment(), readDoc(uri).length}); }
+            catch (FileNotFoundException ignored) {}
+        } else {
+            File f = file(getContext(), uri);
+            c.addRow(new Object[]{f.getName(), f.length()});
+        }
         return c;
     }
     @Override public Uri insert(Uri uri, ContentValues values) { return null; }

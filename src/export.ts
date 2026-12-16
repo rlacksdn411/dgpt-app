@@ -61,7 +61,9 @@ ${
 // Every table in the answer as CSV (with a BOM so Excel reads Korean correctly).
 export function tablesCsv(body: HTMLElement) {
   const cell = (s: string) => {
-    const v = s.replace(/\s+/g, ' ').trim()
+    const text = s.replace(/\s+/g, ' ').trim()
+    // Quoting protects CSV delimiters but does not stop spreadsheet formula evaluation.
+    const v = /^[\s\p{Cc}\p{Cf}]*[=+@\-＝＋＠－]/u.test(text) ? "'" + text : text
     return /[",\n]/.test(v) ? '"' + v.replace(/"/g, '""') + '"' : v
   }
   const tables = [...body.querySelectorAll('table')].map((t) =>

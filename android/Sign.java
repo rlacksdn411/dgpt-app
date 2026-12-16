@@ -20,6 +20,12 @@ public final class Sign {
             .setAlignmentPreserved(false).setV4SigningEnabled(false).build().sign();
         var verified = new ApkVerifier.Builder(apk).build().verify();
         if (!verified.isVerified() || !verified.isVerifiedUsingV2Scheme()) throw new Exception(verified.getErrors().toString());
+        if (args.length == 4 && new File(args[3]).exists()) {
+            var previous = new ApkVerifier.Builder(new File(args[3])).build().verify();
+            if (!previous.isVerified() || !previous.getSignerCertificates().equals(verified.getSignerCertificates()))
+                throw new SecurityException("Previous APK signature mismatch. Release files unchanged.");
+            System.out.println("Existing release certificate matches");
+        }
         System.out.println("APK signature verified (v2, v3=" + verified.isVerifiedUsingV3Scheme() + ")");
     }
 }

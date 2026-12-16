@@ -1333,6 +1333,8 @@ test('composer thinking menu changes the GPT request and survives restarts', asy
   await button(page, '빠르게').click()
   await page.getByRole('menuitemradio', { name: /보통/ }).click()
   await expect(button(page, '보통')).toBeVisible()
+  // Allow the encrypted IndexedDB write to commit before reloading.
+  await page.waitForTimeout(150)
   await page.reload()
   await expect(button(page, '보통')).toBeVisible()
 })
@@ -1417,7 +1419,7 @@ const openMcp = async (page: Page) => {
   await button(page, '설정').click()
   await page
     .getByRole('region', { name: '설정' })
-    .getByRole('button', { name: /외부 도구/ })
+    .getByRole('button', { name: /^MCP/ })
     .click()
 }
 test('manual MCP test reads tools without enabling a server or sending a chat', async ({ page }) => {
@@ -1438,14 +1440,14 @@ test('manual MCP test reads tools without enabling a server or sending a chat', 
   await button(page, '뒤로').click()
   await button(page, '뒤로').click()
   await expect(page.locator('.composer')).not.toContainText('MCP')
-  await expect(page.getByRole('button', { name: /외부 도구/ })).toHaveCount(0)
+  await expect(page.getByRole('button', { name: /^MCP/ })).toHaveCount(0)
   await ask(page, 'GitHub 프로젝트 설명해줘')
   await expect(page.getByText('문서 결과', { exact: true })).toBeVisible()
   expect(calls[0].body.tools.map((t: any) => t.server_label)).toEqual(['DeepWiki'])
   await openMcp(page)
   await toggle.uncheck()
   await button(page, '뒤로').click()
-  await expect(page.getByRole('button', { name: /외부 도구/ })).toContainText('꺼짐')
+  await expect(page.getByRole('button', { name: /^MCP/ })).toContainText('꺼짐')
 })
 test('manual URL is validated, stored separately and can be removed', async ({ page }) => {
   await connected(page, () => ({ output_text: '응답' }))

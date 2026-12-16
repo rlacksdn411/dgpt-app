@@ -1,9 +1,10 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { dictionaries, deviceLang } from '../src/i18n.ts'
+import { loadAllDictionaries, deviceLang } from '../src/i18n.ts'
 
 // Every language has every entry, nothing is left empty, and lists keep their length.
-test('every language is complete', () => {
+test('every language is complete', async () => {
+  const dictionaries = await loadAllDictionaries()
   const ko = dictionaries.ko
   for (const [code, dict] of Object.entries(dictionaries)) {
     assert.deepEqual(Object.keys(dict).sort(), Object.keys(ko).sort(), code)
@@ -23,7 +24,8 @@ test('every language is complete', () => {
     }
   }
 })
-test('values passed in show up in the sentence', () => {
+test('values passed in show up in the sentence', async () => {
+  const dictionaries = await loadAllDictionaries()
   for (const [code, d] of Object.entries(dictionaries)) {
     assert.match(d.maxFiles(10), /10/, code)
     assert.match(d.oldFormat('a.hwp'), /a\.hwp/, code)
