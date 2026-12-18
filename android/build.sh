@@ -45,7 +45,7 @@ cp -r "$ROOT/android/res/." res/
 cp "$ROOT/public/icon-512.png" res/drawable-nodpi/icon.png
 "$TOOLS/aapt2" compile --dir res -o res.zip
 "$TOOLS/aapt2" link -o base.apk -I "$TOOLS/android-35/android.jar" --manifest "$ROOT/android/AndroidManifest.xml" \
-    --version-code 41 --version-name "$VERSION" -A "$ROOT/dist" res.zip
+    --version-code 42 --version-name "$VERSION" -A "$ROOT/dist" res.zip
 classpath="$TOOLS/android-35/android.jar:$(IFS=:; echo "${libs[*]}")"
 javac --release 11 -encoding UTF-8 -cp "$classpath" -d classes "$ROOT/android/MainActivity.java" "$ROOT/android/CaptureProvider.java" "$ROOT/android/McpTest.java" "$ROOT/android/InferenceService.java" "$ROOT/android/CampusHttp.java" "$ROOT/android/WebFetch.java"
 if [ -f "$ROOT/tests/McpAddressTest.java" ]; then

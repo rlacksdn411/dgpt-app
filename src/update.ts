@@ -1,7 +1,7 @@
 import { fetchLatestRelease } from './gateway'
 import { read, write } from './storage'
 
-export const appVersion = '2.3.1'
+export const appVersion = '2.3.2'
 export const repoReleasesPrefix = 'https://github.com/rlacksdn411/dgpt-app/releases/'
 export const repoReleasesUrl = repoReleasesPrefix + 'latest'
 const checkIntervalMs = 12 * 3600 * 1000
