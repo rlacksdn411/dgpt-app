@@ -21,5 +21,20 @@ public final class McpAddressTest {
             if (!failed) throw new AssertionError("Should reject: " + bad);
         }
         WebFetch.validateUrl("https://github.com/rlacksdn411/dgpt-app");
+        // Verify URI authority / self-provider isolation helpers used by saveFile, file picker, and share.
+        if (!"kr.dgpt.mobile.capture".equals(MainActivity.stripUserInfo("0@kr.dgpt.mobile.capture")))
+            throw new AssertionError("stripUserInfo");
+        if (MainActivity.isExternalAuthority("kr.dgpt.mobile.capture", "kr.dgpt.mobile", "kr.dgpt.mobile"))
+            throw new AssertionError("own capture authority allowed");
+        if (MainActivity.isExternalAuthority("0@kr.dgpt.mobile.capture", "kr.dgpt.mobile", null))
+            throw new AssertionError("multi-user capture authority allowed");
+        if (MainActivity.isExternalAuthority("kr.dgpt.mobile.other", "kr.dgpt.mobile", "kr.dgpt.mobile"))
+            throw new AssertionError("self-owned provider allowed");
+        if (MainActivity.isExternalAuthority("", "kr.dgpt.mobile", null))
+            throw new AssertionError("empty authority allowed");
+        if (!MainActivity.isExternalAuthority("com.android.externalstorage.documents", "kr.dgpt.mobile", "com.android.externalstorage"))
+            throw new AssertionError("external SAF authority rejected");
+        if (CaptureProvider.safe("../a.docx") || CaptureProvider.safe(".a.docx") || CaptureProvider.safe("a.apk") || !CaptureProvider.safe("report.docx"))
+            throw new AssertionError("CaptureProvider.safe");
     }
 }

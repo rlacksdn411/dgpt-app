@@ -26,9 +26,21 @@ public final class CaptureProvider extends ContentProvider {
         dir.mkdirs();
         return dir;
     }
+    static void revokeCaptures(Context context) {
+        File[] files = dir(context).listFiles();
+        if (files == null) return;
+        for (File f : files) {
+            try {
+                Uri uri = Uri.parse("content://" + AUTHORITY + "/" + f.getName());
+                context.revokeUriPermission(uri,
+                    android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION
+                    | android.content.Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
+            } catch (Exception ignored) {}
+            f.delete();
+        }
+    }
     static Uri next(Context context) {
-        File[] old = dir(context).listFiles();
-        if (old != null) for (File f : old) f.delete();
+        revokeCaptures(context);
         String name = "photo-" + new java.text.SimpleDateFormat("yyyyMMdd-HHmmss", java.util.Locale.ROOT)
             .format(new java.util.Date()) + ".jpg";
         return Uri.parse("content://" + AUTHORITY + "/" + name);
@@ -137,9 +149,14 @@ public final class CaptureProvider extends ContentProvider {
             } catch (java.io.IOException e) { throw new FileNotFoundException(); }
         }
         File f = file(getContext(), uri);
-        int flags = mode.contains("w")
-            ? ParcelFileDescriptor.MODE_READ_WRITE | ParcelFileDescriptor.MODE_CREATE | ParcelFileDescriptor.MODE_TRUNCATE
-            : ParcelFileDescriptor.MODE_READ_ONLY;
+        int flags;
+        if ("r".equals(mode)) {
+            flags = ParcelFileDescriptor.MODE_READ_ONLY;
+        } else if ("w".equals(mode) || "wt".equals(mode) || "rw".equals(mode) || "rwt".equals(mode)) {
+            flags = ParcelFileDescriptor.MODE_READ_WRITE | ParcelFileDescriptor.MODE_CREATE | ParcelFileDescriptor.MODE_TRUNCATE;
+        } else {
+            throw new SecurityException();
+        }
         return ParcelFileDescriptor.open(f, flags);
     }
     @Override public String getType(Uri uri) { return type(uri.getLastPathSegment() == null ? "" : uri.getLastPathSegment()); }

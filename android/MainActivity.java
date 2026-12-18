@@ -105,10 +105,12 @@ public final class MainActivity extends Activity {
         protectWindow(lockOn());
         web = new WebView(this);
         web.setOverScrollMode(View.OVER_SCROLL_NEVER);
+        web.setFilterTouchesWhenObscured(true);
         accept(getIntent());
         // Resize the WebView itself. Padding a WebView leaves its CSS viewport
         // behind the IME when Android draws the window edge-to-edge.
         frame = new FrameLayout(this);
+        frame.setFilterTouchesWhenObscured(true);
         frame.addView(web, FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT);
         if (android.os.Build.VERSION.SDK_INT >= 30) {
             getWindow().setDecorFitsSystemWindows(false);
@@ -129,9 +131,15 @@ public final class MainActivity extends Activity {
         WebSettings settings = web.getSettings();
         settings.setAllowFileAccess(false);
         settings.setAllowContentAccess(false);
+        settings.setAllowFileAccessFromFileURLs(false);
+        settings.setAllowUniversalAccessFromFileURLs(false);
+        settings.setGeolocationEnabled(false);
+        settings.setSaveFormData(false);
+        settings.setMediaPlaybackRequiresUserGesture(true);
         settings.setJavaScriptEnabled(true);
         settings.setDomStorageEnabled(true);
         settings.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);
+        android.webkit.CookieManager.getInstance().setAcceptCookie(false);
         web.setWebViewClient(new WebViewClient() {
             @Override public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
                 Uri url = request.getUrl();
@@ -328,6 +336,24 @@ public final class MainActivity extends Activity {
             return false;
         }
     }
+    // Strip optional multi-user prefix ("0@authority") and reject non-content or self-owned URIs.
+    static String stripUserInfo(String authority) {
+        if (authority == null) return "";
+        int at = authority.lastIndexOf('@');
+        return at >= 0 ? authority.substring(at + 1) : authority;
+    }
+    static boolean isExternalAuthority(String authority, String selfPackage, String resolvedPackage) {
+        String host = stripUserInfo(authority);
+        if (host.isEmpty() || CaptureProvider.AUTHORITY.equalsIgnoreCase(host)) return false;
+        return resolvedPackage == null || !resolvedPackage.equals(selfPackage);
+    }
+    private boolean isExternalContentUri(Uri uri) {
+        if (uri == null || !"content".equalsIgnoreCase(uri.getScheme())) return false;
+        String auth = stripUserInfo(uri.getAuthority());
+        if (auth.isEmpty() || CaptureProvider.AUTHORITY.equalsIgnoreCase(auth)) return false;
+        android.content.pm.ProviderInfo pi = getPackageManager().resolveContentProvider(auth, 0);
+        return isExternalAuthority(uri.getAuthority(), getPackageName(), pi == null ? null : pi.packageName);
+    }
     @Override protected void onActivityResult(int code, int result, Intent data) {
         super.onActivityResult(code,result,data);
         if (code == 4) {
@@ -335,10 +361,17 @@ public final class MainActivity extends Activity {
             pendingSave = null;
             String state = "cancel";
             if (result == RESULT_OK && data != null && data.getData() != null && bytes != null) {
-                try (OutputStream out = getContentResolver().openOutputStream(data.getData(), "wt")) {
-                    out.write(bytes);
-                    state = "ok";
-                } catch (Exception e) { state = "fail"; }
+                Uri target = data.getData();
+                // Reject file:// paths, self-owned providers, and non-SAF URIs to block arbitrary internal file overwrites.
+                if (!isExternalContentUri(target) || !android.provider.DocumentsContract.isDocumentUri(this, target)) {
+                    state = "fail";
+                } else {
+                    try (OutputStream out = getContentResolver().openOutputStream(target, "wt")) {
+                        if (out == null) throw new IOException();
+                        out.write(bytes);
+                        state = "ok";
+                    } catch (Exception e) { state = "fail"; }
+                }
             }
             web.evaluateJavascript("window.dgptSaved && dgptSaved('" + state + "')", null);
             return;
@@ -356,7 +389,8 @@ public final class MainActivity extends Activity {
         }
         if (code == 1 && selection != null) {
             java.util.ArrayList<Uri> uris = new java.util.ArrayList<>();
-            if (capture != null) {
+            boolean fromCamera = capture != null;
+            if (fromCamera) {
                 if (result == RESULT_OK && CaptureProvider.size(this, capture) > 0) uris.add(capture);
                 else clearCaptures();
                 capture = null;
@@ -364,8 +398,8 @@ public final class MainActivity extends Activity {
                 android.content.ClipData clip = data.getClipData();
                 if (clip != null) for (int i = 0; i < clip.getItemCount(); i++) uris.add(clip.getItemAt(i).getUri());
                 else if (data.getData() != null) uris.add(data.getData());
+                uris.removeIf(u -> !isExternalContentUri(u));
             }
-            uris.removeIf(u -> u == null || !"content".equals(u.getScheme()));
             selection.onReceiveValue(uris.isEmpty() ? null : uris.toArray(new Uri[0]));
             selection = null;
         }
@@ -414,7 +448,8 @@ public final class MainActivity extends Activity {
             if (sharePrompt != null) sharePrompt.dismiss();
         }
         String cid = intent.getStringExtra(InferenceService.EXTRA_CHAT_ID);
-        if (cid != null && !cid.isEmpty()) pendingOpenChat = cid;
+        String nonce = intent.getStringExtra(InferenceService.EXTRA_NONCE);
+        if (cid != null && !cid.isEmpty() && InferenceService.NONCE.equals(nonce)) pendingOpenChat = cid;
     }
     @Override public void onConfigurationChanged(Configuration config) {
         super.onConfigurationChanged(config);
@@ -592,8 +627,7 @@ public final class MainActivity extends Activity {
         if (no != null) no.run();
     }
     private void clearCaptures() {
-        File[] files = CaptureProvider.dir(this).listFiles();
-        if (files != null) for (File f : files) f.delete();
+        CaptureProvider.revokeCaptures(this);
     }
     @Override public void onBackPressed() {
         if (locked) { moveTaskToBack(true); return; }
@@ -1036,11 +1070,13 @@ public final class MainActivity extends Activity {
                 JSONArray files = new JSONArray();
                 long totalBytes = 0;
                 for (Uri uri : uris) {
-                    if (uri == null || !"content".equals(uri.getScheme()) ||
-                        CaptureProvider.AUTHORITY.equals(uri.getHost())) continue;
+                    if (!isExternalContentUri(uri)) continue;
                     String name = "shared";
                     try (Cursor c = getContentResolver().query(uri, new String[]{OpenableColumns.DISPLAY_NAME}, null, null, null)) {
-                        if (c != null && c.moveToFirst() && c.getString(0) != null) name = c.getString(0);
+                        if (c != null && c.moveToFirst() && c.getString(0) != null) {
+                            String raw = c.getString(0).replaceAll("[\\\\/:*?\"<>|\\p{Cntrl}]+", " ").trim();
+                            if (!raw.isEmpty() && !raw.startsWith(".")) name = raw.length() > 120 ? raw.substring(0, 120) : raw;
+                        }
                     } catch (Exception ignored) {}
                     ByteArrayOutputStream bytes = new ByteArrayOutputStream();
                     try (InputStream in = getContentResolver().openInputStream(uri)) {
@@ -1104,13 +1140,21 @@ public final class MainActivity extends Activity {
         // Lets the user pick where to save a file (CSV, Markdown) and writes it there.
         @JavascriptInterface public void saveFile(String token, String name, String mime, String data) {
             if (!allowed(token)) return;
+            if (data == null || data.length() > 16*1024*1024) {
+                web.post(() -> web.evaluateJavascript("window.dgptSaved && dgptSaved('fail')", null));
+                return;
+            }
             byte[] bytes;
             try { bytes = Base64.decode(data, 2); }
             catch (Exception e) { web.post(() -> web.evaluateJavascript("window.dgptSaved && dgptSaved('fail')", null)); return; }
+            String cleanName = name == null ? "dgpt" : name.replaceAll("[\\\\/:*?\"<>|\\p{Cntrl}]+", " ").trim();
+            if (cleanName.isEmpty() || cleanName.startsWith(".")) cleanName = "dgpt";
+            if (cleanName.length() > 120) cleanName = cleanName.substring(0, 120).trim();
+            final String title = cleanName;
             runOnUiThread(() -> {
                 pendingSave = bytes;
                 Intent i = new Intent(Intent.ACTION_CREATE_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
-                    .setType(mime).putExtra(Intent.EXTRA_TITLE, name);
+                    .setType(mime).putExtra(Intent.EXTRA_TITLE, title);
                 try {
                     startActivityForResult(i, 4);
                 } catch (Exception e) {
@@ -1134,8 +1178,13 @@ public final class MainActivity extends Activity {
                 Uri uri = CaptureProvider.saveDoc(MainActivity.this, clean, Base64.decode(data, 2));
                 Intent i = new Intent(Intent.ACTION_VIEW).setDataAndType(uri, mime)
                     .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
-                startActivity(i);
-                return true;
+                try {
+                    startActivity(i);
+                    return true;
+                } catch (Exception launchErr) {
+                    CaptureProvider.clearDoc(MainActivity.this);
+                    return false;
+                }
             } catch (Exception e) {
                 return false;
             }

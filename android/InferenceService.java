@@ -20,6 +20,8 @@ import java.util.Map;
 public final class InferenceService extends Service {
     static final String EXTRA_TITLE = "title";
     static final String EXTRA_CHAT_ID = "dgpt_chat_id";
+    static final String EXTRA_NONCE = "dgpt_nonce";
+    static final String NONCE = java.util.UUID.randomUUID().toString();
     private static final String CH_PROGRESS = "dgpt_progress";
     private static final String CH_DONE = "dgpt_done";
     private static final int ID_PROGRESS = 101;
@@ -82,7 +84,10 @@ public final class InferenceService extends Service {
             .setAction(Intent.ACTION_MAIN)
             .addCategory(Intent.CATEGORY_LAUNCHER)
             .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
-        if (chatId != null && !chatId.isEmpty()) intent.putExtra(EXTRA_CHAT_ID, chatId);
+        if (chatId != null && !chatId.isEmpty()) {
+            intent.putExtra(EXTRA_CHAT_ID, chatId);
+            intent.putExtra(EXTRA_NONCE, NONCE);
+        }
         return PendingIntent.getActivity(
             ctx, chatId != null && !chatId.isEmpty() ? 2 : 1, intent,
             PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
